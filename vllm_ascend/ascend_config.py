@@ -445,6 +445,7 @@ class AscendConfig:
             "weight_nz_mode": 1,
             "enable_moe_tail_plain_add": false,
             "enable_kda_conv_state_inplace": false,
+            "enable_pad_mask_writeback": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -632,6 +633,12 @@ class AscendConfig:
     # buffer and core_attn_out), since decode never reads graph-padding rows:
     # state writes skip PAD_SLOT_ID and sampling indexes real requests only.
     enable_kda_conv_state_inplace: bool = False
+
+    # Replace the per-layer arange/less/logical_not/masked_fill padding mask
+    # (KDA recurrent output) and its DSA NoPE attention twin with the existing
+    # single-launch recurrent writeback. Only steady-state spec-verify steps
+    # take the shortcut; mixed batches keep the original path byte for byte.
+    enable_pad_mask_writeback: bool = False
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
