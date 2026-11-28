@@ -447,6 +447,7 @@ class AscendConfig:
             "enable_kda_conv_state_inplace": false,
             "enable_pad_mask_writeback": false,
             "enable_sfa_kv_q_multistream": false,
+            "enable_kda_fg_bmm_merge": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -649,6 +650,14 @@ class AscendConfig:
     # path is touched (GLM5.3-Flash is NoPE, so the fused prolog paths are
     # never selected). Default False keeps the original single-stream order.
     enable_sfa_kv_q_multistream: bool = False
+    # Run the two low-rank f_a/g_a projections ([T,128]x[2048,128] each) as a
+    # single batched matmul (bmm, batch=2) and collapse the two per-branch
+    # slices into one contiguous slice. f_a/g_a are adjacent shards of the
+    # fused in_proj output, so a single slice + view feeds both branches.
+    # Decode/MTP keeps T fixed at 1+num_speculative_tokens, so the batched
+    # shape is graph-capturable. Falls back to the original two-linear path
+    # when the branch weights are quantized or not a plain bf16/fp16 matmul.
+    enable_kda_fg_bmm_merge: bool = False
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
