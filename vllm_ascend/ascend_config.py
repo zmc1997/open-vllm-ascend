@@ -448,6 +448,7 @@ class AscendConfig:
             "enable_pad_mask_writeback": false,
             "enable_sfa_kv_q_multistream": false,
             "enable_kda_fg_bmm_merge": false,
+            "enable_indexer_tail_kg_cat": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -658,6 +659,14 @@ class AscendConfig:
     # shape is graph-capturable. Falls back to the original two-linear path
     # when the branch weights are quantized or not a plain bf16/fp16 matmul.
     enable_kda_fg_bmm_merge: bool = False
+    # Merge the two DSA indexer tail projections (key / gate, both
+    # [N,4096]x[128,4096]) into one [N,4096]x[256,4096] GEMM. They share the
+    # same gathered hidden input, so concatenating the weights along N needs
+    # no input reshuffle at all (this is why it beats the bmm form used for
+    # f_a/g_a, which had to pay an AsStrided kernel). The tail writeback
+    # triton kernel gains key/gate row-stride arguments so it can consume the
+    # fused [N,256] buffer, or a layer-normed key plus a strided gate view.
+    enable_indexer_tail_kg_cat: bool = False
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
