@@ -446,6 +446,7 @@ class AscendConfig:
             "enable_moe_tail_plain_add": false,
             "enable_kda_conv_state_inplace": false,
             "enable_pad_mask_writeback": false,
+            "enable_sfa_kv_q_multistream": false,
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -639,6 +640,15 @@ class AscendConfig:
     # single-launch recurrent writeback. Only steady-state spec-verify steps
     # take the shortcut; mixed batches keep the original path byte for byte.
     enable_pad_mask_writeback: bool = False
+
+    # Decode steady state: run the SFA KV chain (kv norm -> block quant ->
+    # cat -> scatter, all Vector work) on an auxiliary stream while the q
+    # chain (q_b_proj + absorbed q, all Cube work) runs on the main stream.
+    # The KV chain is ~30us/layer of pure Vector work that currently sits
+    # back-to-back in front of the Cube work. Only the NATIVE preprocessing
+    # path is touched (GLM5.3-Flash is NoPE, so the fused prolog paths are
+    # never selected). Default False keeps the original single-stream order.
+    enable_sfa_kv_q_multistream: bool = False
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
