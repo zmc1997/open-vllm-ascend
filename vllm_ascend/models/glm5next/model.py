@@ -496,6 +496,21 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        # Small-row mHC candidate: static metadata gate, no cache/runner hooks.
+        if (
+            x.ndim == 3 and x.shape[1:] == (4, 4096) and 0 < x.shape[0] <= 4
+            and x.dtype == torch.bfloat16 and x.is_contiguous()
+            and hc_fn.dtype == torch.float32 and hc_fn.is_contiguous()
+            and norm_weight is not None and norm_weight.is_contiguous()
+            and norm_weight.dtype == torch.bfloat16 and self.mhc_post_mult_value == 2.0
+        ):
+            from vllm_ascend.ops.triton.hc_pre_norm_small import hc_pre_norm
+            layer_input, post_mix, res_mix = hc_pre_norm(
+                x, hc_fn, hc_scale, hc_base, norm_weight,
+                self.mhc_sinkhorn_iterations, self.rms_norm_eps, self.hc_eps,
+                norm_eps, self.mhc_post_mult_value,
+            )
+            return post_mix.unsqueeze(-1), res_mix, layer_input
         layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
             x,
             hc_fn,
