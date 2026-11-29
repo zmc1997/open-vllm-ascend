@@ -764,7 +764,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc_cpu = query_start_loc_cpu
             num_accepted_tokens = None
             if (
-                ascend_envs.VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV
+                (ascend_envs.VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV or ascend_envs.VLLM_ASCEND_KDA_3IN1_AIV)
                 and num_decodes > 0
                 and query_start_loc_cpu.numel() > num_decodes
             ):
@@ -777,7 +777,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             assert spec_sequence_indices is not None
             assert non_spec_sequence_indices is not None
 
-            if ascend_envs.VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV:
+            if ascend_envs.VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV or ascend_envs.VLLM_ASCEND_KDA_3IN1_AIV:
                 spec_lens_cpu = query_lens_cpu[spec_sequence_masks_cpu]
                 spec_max_seq_len_per_req = int(spec_lens_cpu.max().item()) if spec_lens_cpu.numel() > 0 else 0
             non_spec_query_lens_cpu = query_lens_cpu[~spec_sequence_masks_cpu]

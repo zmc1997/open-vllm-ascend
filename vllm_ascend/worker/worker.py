@@ -98,6 +98,7 @@ from vllm_ascend.attention.glm53_index_stream import model_uses_kpool_indexer, p
 from vllm_ascend.attention.sfa_nope512_a3 import preload_sfa_nope512_a3
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.models.glm5next.ops.direct_conv1d_a3 import preload_direct_conv1d_a3
+from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import preload_direct_kda_3in1_ext
 from vllm_ascend.models.glm5next.ops.direct_recurrent_kda_a3 import preload_direct_recurrent_kda_a3
 from vllm_ascend.models.glm5next.ops.hc_fused_a3 import preload_hc_fused_a3
 from vllm_ascend.ops.kpool_direct_a3 import prepare_kpool_direct_ready
@@ -508,6 +509,7 @@ class NPUWorker(WorkerBase):
             preload_index_stream(device)
         preload_sfa_nope512_a3(device)
         preload_direct_conv1d_a3(device)
+        preload_direct_kda_3in1_ext(device)
         preload_direct_recurrent_kda_a3(device)
         preload_hc_fused_a3(device)
         prepare_kpool_direct_ready(device)

@@ -124,6 +124,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # normalized query int8 dynamic quantization across q_proj and indexer.wq_b.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_MLA_EPILOGUE_QUANT_OPT": lambda: _strict_binary_env("VLLM_ASCEND_MLA_EPILOGUE_QUANT_OPT", "0"),
+    # Opt-in: fuse GLM-5.3-Flash linear attention causal 1D convolution,
+    # recurrent state update, and gated RMSNorm into one Ascend 910C vector kernel.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_KDA_3IN1_AIV": lambda: _strict_binary_env("VLLM_ASCEND_KDA_3IN1_AIV", "0"),
 }
 
 # end-env-vars-definition
