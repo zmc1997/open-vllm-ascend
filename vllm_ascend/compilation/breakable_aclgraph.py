@@ -31,6 +31,7 @@ from vllm_ascend.compilation.acl_graph import (
     get_draft_graph_params,
     get_draft_graph_prefill_params,
     get_graph_params,
+    should_skip_empty_full_graph_replay_sync,
     weak_ref_workspaces,
 )
 
@@ -50,6 +51,10 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
 
         self.use_eagle = use_eagle
         self.enable_enpu = enable_enpu
+        self.attn_backend: Any = None
+
+    def set_attn_backend(self, attn_backend: Any) -> None:
+        self.attn_backend = attn_backend
 
     def _capture(
         self,
@@ -85,7 +90,17 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             # Match ACLGraphWrapper's ordering between async attention
             # parameter updates and the previous/current FULL graph replay.
             is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
-            if not self.enable_enpu and not is_draft_eagle:
+            skip_sfa_sync = should_skip_empty_full_graph_replay_sync(
+                vllm_config=self.vllm_config,
+                runtime_mode=forward_context.cudagraph_runtime_mode,
+                is_draft_model=bool(_EXTRA_CTX.is_draft_model),
+                enable_enpu=bool(self.enable_enpu),
+                batch_descriptor=(
+                    getattr(forward_context, "batch_descriptor", None)
+                    or getattr(entry, "batch_descriptor", None)
+                ),
+                attn_backend=self.attn_backend,
+            )
+            if not self.enable_enpu and not is_draft_eagle and not skip_sfa_sync:
                 torch.npu.current_stream().synchronize()
-        super()._replay(entry, args, kwargs)
-        return entry.output
+        return super()._replay(entry, args, kwargs)

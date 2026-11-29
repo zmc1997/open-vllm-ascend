@@ -20,10 +20,11 @@ from vllm.forward_context import BatchDescriptor, get_forward_context
 from vllm.logger import logger
 from vllm.platforms import current_platform
 
+import vllm_ascend.envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
+from ..utils import enable_sfa, super_kernel_scope, use_updatable_graph, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -50,6 +51,61 @@ def _is_stream_resource_capture_error(exc: RuntimeError) -> bool:
 def _is_old_hdk_capture_error(exc: RuntimeError) -> bool:
     message = str(exc).lower()
     return any(marker in message for marker in _OLD_HDK_CAPTURE_ERROR_MARKERS)
+
+
+def _is_sfa_or_kpool_model(vllm_config: VllmConfig) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_text_cfg = getattr(model_config, "hf_text_config", None)
+    hf_cfg = getattr(model_config, "hf_config", None)
+    has_index_topk = (
+        getattr(hf_text_cfg, "index_topk", None) is not None
+        or getattr(hf_cfg, "index_topk", None) is not None
+    )
+    has_active_kpool = has_index_topk and (
+        getattr(hf_text_cfg, "index_kpool", None) is not None
+        or getattr(hf_cfg, "index_kpool", None) is not None
+    )
+    return has_active_kpool or (has_index_topk and enable_sfa(vllm_config))
+
+
+def should_skip_empty_full_graph_replay_sync(
+    *,
+    vllm_config: VllmConfig,
+    runtime_mode: CUDAGraphMode,
+    is_draft_model: bool,
+    enable_enpu: bool,
+    batch_descriptor: BatchDescriptor | None,
+    attn_backend: Any = None,
+    is_sfa_or_kpool_model: bool | None = None,
+    is_updatable_graph: bool | None = None,
+) -> bool:
+    """Return True when a FULL static graph replay has no mutable graph params to synchronize."""
+    if (
+        not ascend_envs.VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC
+        or runtime_mode != CUDAGraphMode.FULL
+        or is_draft_model
+        or enable_enpu
+    ):
+        return False
+    if is_updatable_graph is None:
+        if attn_backend is None:
+            return False
+        is_updatable_graph = use_updatable_graph(attn_backend)
+    if is_updatable_graph:
+        return False
+    num_tokens = getattr(batch_descriptor, "num_tokens", None)
+    graph_params = _graph_params
+    if (
+        graph_params is None
+        or num_tokens is None
+        or graph_params.events.get(num_tokens)
+        or graph_params.handles.get(num_tokens)
+        or graph_params.attn_params.get(num_tokens)
+    ):
+        return False
+    if is_sfa_or_kpool_model is not None:
+        return is_sfa_or_kpool_model
+    return _is_sfa_or_kpool_model(vllm_config)
 
 
 @dataclasses.dataclass
@@ -125,9 +181,20 @@ class ACLGraphWrapper:
         self.enable_enpu = enable_enpu
         self.use_eagle = use_eagle
         self.update_stream = update_stream
-        self.attn_backend = None
+        self._attn_backend = None
+        self._is_sfa_or_kpool_model = _is_sfa_or_kpool_model(vllm_config)
+        self._use_updatable_graph = False
         self.draft_model_metadata: list[dict[str, Any]] = []
         _acl_graph_wrappers.add(self)
+
+    @property
+    def attn_backend(self):
+        return self._attn_backend
+
+    @attn_backend.setter
+    def attn_backend(self, attn_backend):
+        self._attn_backend = attn_backend
+        self._use_updatable_graph = attn_backend is not None and use_updatable_graph(attn_backend)
 
     def set_update_stream(self, update_stream):
         self.update_stream = update_stream
@@ -291,10 +358,20 @@ class ACLGraphWrapper:
         # When enable_enpu is on, model_runner orders update vs replay; skip here.
         # When FULL + EAGLE draft (merge path), replay does not need this barrier.
         is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
-        need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle
+        skip_sfa_sync = should_skip_empty_full_graph_replay_sync(
+            vllm_config=self.vllm_config,
+            runtime_mode=self.runtime_mode,
+            is_draft_model=bool(_EXTRA_CTX.is_draft_model),
+            enable_enpu=bool(self.enable_enpu),
+            batch_descriptor=batch_descriptor,
+            attn_backend=self.attn_backend,
+            is_sfa_or_kpool_model=self._is_sfa_or_kpool_model,
+            is_updatable_graph=self._use_updatable_graph if self._attn_backend is not None else None,
+        )
+        need_sync = self.runtime_mode == CUDAGraphMode.FULL and not is_draft_eagle and not skip_sfa_sync
         if not self.enable_enpu and need_sync:
             torch.npu.current_stream().synchronize()
-        if self.runtime_mode == CUDAGraphMode.FULL and use_updatable_graph(self.attn_backend):
+        if self.runtime_mode == CUDAGraphMode.FULL and self._use_updatable_graph:
             self._updatable_graph_replay(forward_context, entry.aclgraph)
         else:
             entry.aclgraph.replay()

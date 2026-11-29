@@ -87,6 +87,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: skip the redundant host stream synchronize before FULL static
+    # ACLGraph replay on Sparse Flash Attention / Key-Pool models when no
+    # mutable graph parameters are registered for the replayed token bucket.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC": lambda: _strict_binary_env("VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC", "0"),
     # Opt-in: merge GLM-5.3-Flash linear attention gate projections (f_b_proj and
     # g_b_proj) into a single batched matrix multiplication.
     # Default: 0 (disabled). Valid values: 0 or 1.

@@ -63,6 +63,7 @@ class TestEnvVariables(TestBase):
     def test_debug_env_vars_are_strict_and_disabled_by_default(self):
         strict_binary_vars = (
             "VLLM_ASCEND_KVPOOL_RANGE_DEBUG",
+            "VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC",
             "VLLM_ASCEND_KDA_FG_BMM",
             "VLLM_ASCEND_DIRECT_CONV1D_AIV",
             "VLLM_ASCEND_INDEXER_KPOOL_DIRECT",
