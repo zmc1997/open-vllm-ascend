@@ -149,6 +149,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.ops.direct_meta_aiv import (
     _MAX_FUSED_SLOT_MAPPING_TOKENS,
     is_direct_meta_aiv_enabled,
+    is_direct_prepare_inputs_fused_available,
     prepare_direct_meta_aiv_ready,
     try_direct_prepare_inputs_fused,
 )
@@ -566,6 +567,7 @@ class NPUModelRunner(GPUModelRunner):
         self._gdn_fused_spec_groups: list[tuple[int, int, Any]] | None = None
         self._direct_meta_req_indices_i32: CpuGpuBuffer | None = None
         self._direct_meta_prev_positions_i32: CpuGpuBuffer | None = None
+        self._spec_decode_meta_buf: CpuGpuBuffer | None = None
 
         # kv role
         self.is_kv_producer = False
@@ -1088,8 +1090,10 @@ class NPUModelRunner(GPUModelRunner):
                 "VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC=1."
             )
             return False
+        hw_ok = bool(get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY))
         if (
-            not self.use_async_scheduling
+            not hw_ok
+            or not self.use_async_scheduling
             or not self.use_async_spec_decode
             or self.cache_config.mamba_cache_mode != "align"
             or self.use_compress
@@ -1098,7 +1102,6 @@ class NPUModelRunner(GPUModelRunner):
             or self.broadcast_pp_output
             or getattr(self, "sparse_kv_offload_enabled", False)
             or getattr(getattr(self, "kvpp", None), "scheduler", None) is not None
-            or not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
             or not get_pp_group().is_last_rank
             or self.num_accepted_tokens_event is None
             or not prev_req_id_to_index
@@ -1211,6 +1214,7 @@ class NPUModelRunner(GPUModelRunner):
                 self.cached.setdefault(cur_hash, set()).add(new_req_data.req_id)
 
     def _on_request_state_removed(self, req_id: str, req_state: Any | None) -> None:
+        self.mamba_state_idx.pop(req_id, None)
         if self._offload_request_states is not None:
             self._offload_request_states.remove_request(req_id)
         if req_state is None:
@@ -1587,24 +1591,21 @@ class NPUModelRunner(GPUModelRunner):
         # _update_states_after_model_execute for hybrid models).
         defer_mamba_align = self._can_defer_mamba_align(scheduler_output, prev_req_id_to_index)
         is_mamba_align = self.cache_config.mamba_cache_mode == "align"
-        if defer_mamba_align:
-            # Entry execute_model() already issued current_stream().wait_event(
-            # self.num_accepted_tokens_event); CPU sync & stage run after forward.
-            assert self.num_accepted_tokens_event is not None
-        elif self.num_accepted_tokens_event is not None:
-            self.num_accepted_tokens_event.synchronize()
-            self._sync_num_accepted_tokens(
-                num_reqs, has_prev_mapping=bool(prev_req_id_to_index)
-            )
-            self.num_accepted_tokens.np[num_reqs:].fill(1)
-            # On mamba align fallback, execute_model() runs preprocess_mamba()
-            # and uploads the final num_accepted_tokens buffer once afterward
-            # so pinned num_accepted_tokens.np is never overwritten mid-DMA.
-            if not is_mamba_align:
-                self.num_accepted_tokens.copy_to_gpu()
-        else:
-            self.num_accepted_tokens.np.fill(1)
-            self.num_accepted_tokens.gpu.fill_(1)
+        if not defer_mamba_align:
+            if self.num_accepted_tokens_event is not None:
+                self.num_accepted_tokens_event.synchronize()
+                self._sync_num_accepted_tokens(
+                    num_reqs, has_prev_mapping=bool(prev_req_id_to_index)
+                )
+                self.num_accepted_tokens.np[num_reqs:].fill(1)
+                # On mamba align fallback, execute_model() runs preprocess_mamba()
+                # and uploads the final num_accepted_tokens buffer once afterward
+                # so pinned num_accepted_tokens.np is never overwritten mid-DMA.
+                if not is_mamba_align:
+                    self.num_accepted_tokens.copy_to_gpu()
+            else:
+                self.num_accepted_tokens.np.fill(1)
+                self.num_accepted_tokens.gpu.fill_(1)
 
         # Update num_computed_tokens on GPU. In async spec decode,
         # CPU values are optimistic (all drafts accepted). The kernel
@@ -1622,7 +1623,7 @@ class NPUModelRunner(GPUModelRunner):
                 # so update_num_computed_tokens_for_batch_change ignores the CPU fallback
                 # argument; avoid per-step pinned clone + Event allocation on the hot path.
                 computed_token_tensor_cpu = self.num_computed_tokens[:num_reqs]
-            elif defer_mamba_align or (self.uses_mrope and (is_mamba_align or self.use_compress)):
+            elif self.uses_mrope and (is_mamba_align or self.use_compress):
                 # Snapshot optimistic CPU counts before deferred_state_corrections_fn()
                 # mutates num_computed_tokens_cpu_tensor in place (covers both deferred
                 # and fallback M-RoPE drift calculation without pinned DMA races).
@@ -1657,6 +1658,7 @@ class NPUModelRunner(GPUModelRunner):
             and not self.uses_mrope
             and 1 <= num_reqs <= 64
             and 0 <= total_num_scheduled_tokens <= 512
+            and is_direct_prepare_inputs_fused_available(self.device)
         ):
             assert valid_sampled_token_count_gpu is not None
             max_prev_pos = int(self.prev_positions.np[:num_reqs].max())
@@ -1691,64 +1693,47 @@ class NPUModelRunner(GPUModelRunner):
                 and prev_cap <= min_prev_buf
                 and total_num_scheduled_tokens <= fused_max_tokens <= 0x7FFFFFFF
             ):
-                op5_prev_pos_gpu = self._stage_direct_meta_i32(
-                    "_direct_meta_prev_positions_i32",
-                    self.prev_positions,
-                    num_reqs,
-                    capacity=int(getattr(self, "max_num_reqs", num_reqs) or num_reqs),
-                    already_copied=(prev_positions_gpu is not None),
+                if prev_positions_gpu is None:
+                    self.prev_positions.copy_to_gpu(num_reqs)
+                    prev_positions_gpu = self.prev_positions.gpu[:num_reqs]
+                self.req_indices.copy_to_gpu(total_num_scheduled_tokens)
+                req_indices_gpu = self.req_indices.gpu[:total_num_scheduled_tokens]
+                req_indices_copied = True
+                self.prev_num_draft_tokens.copy_to_gpu()
+                prev_drafts_copied = True
+                # Under deferred Mamba alignment (without M-RoPE), every row has
+                # prev_idx >= 0 and prev_drafts > 0 so the kernel never reads
+                # cpu_num_computed_tokens. Pass disjoint num_scheduled_tokens_gpu to
+                # satisfy the byte-overlap guard against self.num_computed_tokens.
+                cpu_comp_for_fused = (
+                    num_scheduled_tokens_gpu
+                    if (defer_mamba_align and not self.uses_mrope)
+                    else computed_token_tensor_cpu
                 )
-                op5_req_idx_gpu = self._stage_direct_meta_i32(
-                    "_direct_meta_req_indices_i32",
-                    self.req_indices,
-                    total_num_scheduled_tokens,
-                    capacity=int(
-                        getattr(self, "max_num_tokens", total_num_scheduled_tokens)
-                        or total_num_scheduled_tokens
-                    ),
-                    already_copied=False,
+                fused_prepare_done = try_direct_prepare_inputs_fused(
+                    self.num_computed_tokens[:prev_cap],
+                    self.num_accepted_tokens.gpu,
+                    prev_positions_gpu,
+                    valid_sampled_token_count_gpu[:prev_cap],
+                    self.prev_num_draft_tokens.gpu[:prev_cap],
+                    cpu_comp_for_fused,
+                    req_indices_gpu,
+                    self.query_pos.gpu[:total_num_scheduled_tokens],
+                    num_scheduled_tokens_gpu,
+                    self.positions[:total_num_scheduled_tokens],
+                    self.seq_lens,
+                    num_reqs=num_reqs,
+                    num_tokens=total_num_scheduled_tokens,
+                    max_num_tokens=fused_max_tokens,
+                    pad_id=PAD_SLOT_ID,
+                    mamba_post_out=mamba_post_src[:prev_cap] if mamba_post_src is not None else None,
+                    query_start_loc=self.query_start_loc.gpu[: num_reqs + 1] if fuse_sm else None,
+                    block_tables=bt._fused_block_tables if fuse_sm else (),
+                    slot_mappings=bt._fused_slot_mappings if fuse_sm else (),
+                    block_sizes=bt._fused_block_sizes_host if fuse_sm else (),
+                    circular=bt._fused_circular_host if fuse_sm else (),
                 )
-                if op5_prev_pos_gpu is not None and op5_req_idx_gpu is not None:
-                    if op5_prev_pos_gpu.data_ptr() == self.prev_positions.gpu.data_ptr():
-                        prev_positions_gpu = op5_prev_pos_gpu
-                    if op5_req_idx_gpu.data_ptr() == self.req_indices.gpu.data_ptr():
-                        req_indices_gpu = op5_req_idx_gpu
-                        req_indices_copied = True
-                    self.prev_num_draft_tokens.copy_to_gpu()
-                    prev_drafts_copied = True
-                    # Under deferred Mamba alignment (without M-RoPE), every row has
-                    # prev_idx >= 0 and prev_drafts > 0 so the kernel never reads
-                    # cpu_num_computed_tokens. Pass disjoint num_scheduled_tokens_gpu to
-                    # satisfy the byte-overlap guard against self.num_computed_tokens.
-                    cpu_comp_for_fused = (
-                        num_scheduled_tokens_gpu
-                        if (defer_mamba_align and not self.uses_mrope)
-                        else computed_token_tensor_cpu
-                    )
-                    fused_prepare_done = try_direct_prepare_inputs_fused(
-                        self.num_computed_tokens[:prev_cap],
-                        self.num_accepted_tokens.gpu,
-                        op5_prev_pos_gpu,
-                        valid_sampled_token_count_gpu[:prev_cap],
-                        self.prev_num_draft_tokens.gpu[:prev_cap],
-                        cpu_comp_for_fused,
-                        op5_req_idx_gpu,
-                        self.query_pos.gpu[:total_num_scheduled_tokens],
-                        num_scheduled_tokens_gpu,
-                        self.positions[:total_num_scheduled_tokens],
-                        self.seq_lens,
-                        num_reqs=num_reqs,
-                        num_tokens=total_num_scheduled_tokens,
-                        max_num_tokens=fused_max_tokens,
-                        pad_id=PAD_SLOT_ID,
-                        mamba_post_out=mamba_post_src[:prev_cap] if mamba_post_src is not None else None,
-                        query_start_loc=self.query_start_loc.gpu[: num_reqs + 1] if fuse_sm else None,
-                        block_tables=bt._fused_block_tables if fuse_sm else (),
-                        slot_mappings=bt._fused_slot_mappings if fuse_sm else (),
-                        block_sizes=bt._fused_block_sizes_host if fuse_sm else (),
-                        circular=bt._fused_circular_host if fuse_sm else (),
-                    )
-                    fused_slot_mapping_done = fused_prepare_done and fuse_sm
+                fused_slot_mapping_done = fused_prepare_done and fuse_sm
 
         if not fused_prepare_done:
             if not req_indices_copied:
@@ -2055,23 +2040,72 @@ class NPUModelRunner(GPUModelRunner):
         # [0, 1, 2, 5, 6, 9]
         target_logits_indices += arange
 
-        cpu_metadata = tuple(
-            torch.from_numpy(value).pin_memory()
-            for value in (
-                cu_num_draft_tokens,
-                cu_num_sampled_tokens,
-                logits_indices,
-                target_logits_indices,
-                bonus_logits_indices,
-            )
-        )
-        (
+        spec_arrays = (
             cu_num_draft_tokens,
             cu_num_sampled_tokens,
             logits_indices,
             target_logits_indices,
             bonus_logits_indices,
-        ) = self._copy_spec_decode_metadata_to_device(cpu_metadata)
+        )
+        packed_buf = None
+        # Only reuse the persistent pinned CpuGpuBuffer under async scheduling,
+        # where synchronize_input_prep() orders the prior step's H2D copy and
+        # consumer work before host writes for the next step.
+        if (
+            bool(getattr(self, "use_async_scheduling", False))
+            and all(
+                arr.dtype in (np.int32, np.int64) and arr.ndim == 1
+                for arr in spec_arrays
+            )
+        ):
+            total_i32 = sum(
+                arr.shape[0] * (2 if arr.dtype == np.int64 else 1)
+                for arr in spec_arrays
+            )
+            packed_buf = self._get_spec_decode_meta_buf(total_i32)
+
+        if packed_buf is not None:
+            buf_np = packed_buf.np
+            buf_gpu = packed_buf.gpu
+            # Pack int64 arrays first (8-byte aligned from offset 0), then int32 arrays,
+            # preserving each exposed tensor's exact dtype in a single H2D copy.
+            packed_slices: list[tuple[int, int, bool]] = [(0, 0, False)] * 5
+            cursor = 0
+            for idx, arr in enumerate(spec_arrays):
+                if arr.dtype == np.int64:
+                    n_i32 = arr.shape[0] * 2
+                    buf_np[cursor : cursor + n_i32].view(np.int64)[:] = arr
+                    packed_slices[idx] = (cursor, cursor + n_i32, True)
+                    cursor += n_i32
+            for idx, arr in enumerate(spec_arrays):
+                if arr.dtype == np.int32:
+                    n_i32 = arr.shape[0]
+                    buf_np[cursor : cursor + n_i32] = arr
+                    packed_slices[idx] = (cursor, cursor + n_i32, False)
+                    cursor += n_i32
+            packed_buf.copy_to_gpu(cursor)
+            (
+                cu_num_draft_tokens,
+                cu_num_sampled_tokens,
+                logits_indices,
+                target_logits_indices,
+                bonus_logits_indices,
+            ) = tuple(
+                buf_gpu[s:e].view(torch.int64) if is_i64 else buf_gpu[s:e]
+                for s, e, is_i64 in packed_slices
+            )
+        else:
+            cpu_metadata = tuple(
+                torch.from_numpy(value).pin_memory()
+                for value in spec_arrays
+            )
+            (
+                cu_num_draft_tokens,
+                cu_num_sampled_tokens,
+                logits_indices,
+                target_logits_indices,
+                bonus_logits_indices,
+            ) = self._copy_spec_decode_metadata_to_device(cpu_metadata)
 
         # Compute the draft token ids.
         # draft_token_indices:      [  1,   2,   3, 105, 106, 208]
@@ -3512,45 +3546,27 @@ class NPUModelRunner(GPUModelRunner):
             if gdn_entries and share_gdn_spec_graph_buffers([b for _, _, b in gdn_entries]):
                 self._gdn_fused_spec_groups = gdn_entries
 
-    def _stage_direct_meta_i32(
-        self,
-        attr_name: str,
-        src_buf: CpuGpuBuffer,
-        count: int,
-        *,
-        capacity: int,
-        already_copied: bool,
-    ) -> torch.Tensor | None:
-        if count < 0:
+    def _get_spec_decode_meta_buf(self, needed: int) -> CpuGpuBuffer | None:
+        if needed <= 0 or not isinstance(getattr(self, "device", None), torch.device):
             return None
-        if src_buf.gpu.dtype == torch.int32:
-            if not already_copied and count > 0:
-                src_buf.copy_to_gpu(count)
-            return src_buf.gpu[:count]
-        if not isinstance(getattr(self, "device", None), torch.device):
-            return None
-        if count > 0:
-            src_slice = src_buf.np[:count]
-            if count == 1:
-                v0 = int(src_slice[0])
-                if v0 < -0x80000000 or v0 > 0x7FFFFFFF:
-                    return None
-            elif int(src_slice.min()) < -0x80000000 or int(src_slice.max()) > 0x7FFFFFFF:
-                return None
-        stage_buf = getattr(self, attr_name, None)
-        if stage_buf is None or stage_buf.cpu.numel() < count:
-            alloc_cap = max(int(capacity), count, 1)
-            stage_buf = CpuGpuBuffer(
-                alloc_cap,
+        buf = getattr(self, "_spec_decode_meta_buf", None)
+        if buf is None:
+            max_reqs = int(getattr(self, "max_num_reqs", 0) or 0)
+            max_tokens = int(getattr(self, "max_num_tokens", 0) or 0)
+            cap = max(needed, 4 * max_reqs + 4 * max_tokens)
+            buf = CpuGpuBuffer(
+                cap,
                 dtype=torch.int32,
                 pin_memory=bool(getattr(self, "pin_memory", False)),
                 device=self.device,
             )
-            setattr(self, attr_name, stage_buf)
-        if count > 0:
-            stage_buf.np[:count] = src_buf.np[:count]
-            stage_buf.copy_to_gpu(count)
-        return stage_buf.gpu[:count]
+            self._spec_decode_meta_aligned8 = (
+                buf.cpu.data_ptr() % 8 == 0 and buf.gpu.data_ptr() % 8 == 0
+            )
+            self._spec_decode_meta_buf = buf
+        elif buf.cpu.numel() < needed:
+            return None
+        return buf if self._spec_decode_meta_aligned8 else None
 
     def _update_full_graph_params_if_needed(
         self,
