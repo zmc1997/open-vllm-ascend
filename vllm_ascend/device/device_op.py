@@ -529,7 +529,8 @@ class BaseDeviceAdaptor:
         block_table: torch.Tensor | None = None,
         sparse_mode: int = 3,
         return_lse: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_zero_tailed: bool = False,
+    ) -> Any:
         if block_table is None:
             block_table = attn_metadata.block_table
         kv = kv_cache[0]
@@ -543,19 +544,36 @@ class BaseDeviceAdaptor:
             torch.float8_e4m3fn,
             torch.float8_e5m2,
         )
+        zero_tailed = False
         if use_kv_quant_sparse_attention:
-            result = cls._execute_kv_quant_sparse_flash_attention_vllm(
-                sfa_impl,
-                ql_nope,
-                q_pe,
-                kv,
-                block_table,
-                topk_indices,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                sparse_mode=sparse_mode,
-                return_lse=return_lse,
-            )
+            if return_zero_tailed:
+                result, zero_tailed = cls._execute_kv_quant_sparse_flash_attention_vllm(
+                    sfa_impl,
+                    ql_nope,
+                    q_pe,
+                    kv,
+                    block_table,
+                    topk_indices,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    attn_metadata=attn_metadata,
+                    sparse_mode=sparse_mode,
+                    return_lse=return_lse,
+                    return_zero_tailed=True,
+                )
+            else:
+                result = cls._execute_kv_quant_sparse_flash_attention_vllm(
+                    sfa_impl,
+                    ql_nope,
+                    q_pe,
+                    kv,
+                    block_table,
+                    topk_indices,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    sparse_mode=sparse_mode,
+                    return_lse=return_lse,
+                )
         else:
             key_rope = kv_cache[1]
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
@@ -579,11 +597,12 @@ class BaseDeviceAdaptor:
         if not isinstance(result, tuple):
             if return_lse:
                 raise RuntimeError("Sparse flash attention did not return softmax max/sum for DCP LSE merge.")
-            return result
-        if return_lse:
-            return result
+            final_result = result
+        elif return_lse:
+            final_result = result
         else:
-            return result[0]
+            final_result = result[0]
+        return (final_result, zero_tailed) if return_zero_tailed else final_result
 
     @staticmethod
     def _execute_kv_quant_sparse_flash_attention_vllm(
@@ -596,9 +615,11 @@ class BaseDeviceAdaptor:
         actual_seq_lengths_query: torch.Tensor,
         actual_seq_lengths_key: torch.Tensor,
         *,
+        attn_metadata=None,
         sparse_mode: int = 3,
         return_lse: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_zero_tailed: bool = False,
+    ) -> Any:
         qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         if not return_lse and qk_rope_head_dim == 0:
             fast_out = try_sfa_nope512_a3(
@@ -614,12 +635,21 @@ class BaseDeviceAdaptor:
                 return_lse=return_lse,
             )
             if fast_out is not None:
-                return fast_out
+                if not return_zero_tailed:
+                    return fast_out
+                zero_tailed = (
+                    isinstance(actual_seq_lengths_query, torch.Tensor)
+                    and actual_seq_lengths_query.dim() == 1
+                    and actual_seq_lengths_query.numel() >= 1
+                    and getattr(attn_metadata, "cum_query_lens", None) is actual_seq_lengths_query
+                    and bool(getattr(attn_metadata, "cum_query_lens_monotonic", False))
+                )
+                return fast_out, zero_tailed
         # torch.cat allocates a fresh contiguous output, so no extra
         # .contiguous() pass is needed here.
         query = torch.cat([ql_nope, q_pe], dim=-1)
         if return_lse or qk_rope_head_dim == 0:
-            return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+            out = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 query=query,
                 key=kv,
                 value=kv,
@@ -641,7 +671,7 @@ class BaseDeviceAdaptor:
                 return_softmax_lse=return_lse,
             )
         else:
-            return torch_npu.npu_kv_quant_sparse_flash_attention(
+            out = torch_npu.npu_kv_quant_sparse_flash_attention(
                 query=query,
                 key=kv,
                 value=kv,
@@ -661,6 +691,7 @@ class BaseDeviceAdaptor:
                 value_quant_mode=2,
                 rope_head_dim=getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]),
             )
+        return (out, False) if return_zero_tailed else out
 
     # ===== SWA / Compressor KV Scatter =====
 
@@ -1135,9 +1166,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         actual_seq_lengths_query: torch.Tensor,
         actual_seq_lengths_key: torch.Tensor,
         *,
+        attn_metadata=None,
         sparse_mode: int = 3,
         return_lse: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_zero_tailed: bool = False,
+    ) -> Any:
         if return_lse or getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1]) == 0:
             # RoPE0 packed C8 is implemented by the vllm-ascend custom operator
             # (csrc/attention/kv_quant_sparse_flash_attention_vllm). The torch_npu
@@ -1154,8 +1187,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 topk_indices,
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
+                attn_metadata=attn_metadata,
                 sparse_mode=sparse_mode,
                 return_lse=return_lse,
+                return_zero_tailed=return_zero_tailed,
             )
         # torch.cat allocates a fresh contiguous output, so no extra
         # .contiguous() pass is needed here.
@@ -1185,7 +1220,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 "C8 sparse flash attention via torch_npu only returns attention_out; "
                 "cannot return softmax max/sum for DCP LSE merge."
             )
-        return result
+        return (result, False) if return_zero_tailed else result
 
     @staticmethod
     def npu_moe_init_routing(

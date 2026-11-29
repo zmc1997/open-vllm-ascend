@@ -28,6 +28,16 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm53_index_stream import index_stream
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata
+from vllm_ascend.attention.sfa_mla_epilogue_quant_opt import (
+    _has_forward_hooks_or_override,
+    apply_prepared_w8a8_linear,
+    is_audited_kpool_indexer_ready,
+    is_mla_epilogue_quant_opt_enabled,
+    is_w8a8_int8_prepared_linear_eligible,
+    prepare_shared_qc_quant,
+    record_qc_stream,
+    register_sfa_impl_class,
+)
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
@@ -67,6 +77,7 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8MXFP8DynamicLinearMethod,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -452,6 +463,8 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    # CPU-proven non-decreasing bounds on cum_query_lens (0 <= qsl[0] <= ... <= qsl[num_reqs] <= num_input_tokens).
+    cum_query_lens_monotonic: bool = False
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -666,6 +679,48 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         cum_query_lens = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
         seq_lens = common_attn_metadata.seq_lens[:num_reqs]
+        cum_query_lens_monotonic = False
+        qsl_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+        if (
+            is_mla_epilogue_quant_opt_enabled()
+            and num_reqs >= 1
+            and isinstance(qsl_cpu, torch.Tensor)
+            and qsl_cpu.device.type == "cpu"
+            and qsl_cpu.numel() >= num_reqs + 1
+        ):
+            if (
+                qsl_cpu.ndim == 1
+                and qsl_cpu.dtype in (torch.int32, torch.int64)
+                and not qsl_cpu.is_neg()
+            ):
+                qsl_np = qsl_cpu.detach().numpy()
+                if num_reqs == 1:
+                    cum_query_lens_monotonic = int(qsl_np[0]) == 0 and 0 <= int(qsl_np[1]) <= num_input_tokens
+                elif num_reqs <= 32:
+                    vals = qsl_np[: num_reqs + 1].tolist()
+                    if vals[0] == 0 and vals[-1] <= num_input_tokens:
+                        cum_query_lens_monotonic = True
+                        prev = 0
+                        for v in vals[1:]:
+                            if v < prev:
+                                cum_query_lens_monotonic = False
+                                break
+                            prev = v
+                else:
+                    qsl_view = qsl_np[: num_reqs + 1]
+                    cum_query_lens_monotonic = bool(
+                        int(qsl_view[0]) == 0
+                        and int(qsl_view[-1]) <= num_input_tokens
+                        and bool((qsl_view[1:] >= qsl_view[:-1]).all())
+                    )
+            else:
+                qsl_slice = qsl_cpu[: num_reqs + 1]
+                diffs = qsl_slice[1:] - qsl_slice[:-1]
+                cum_query_lens_monotonic = bool(
+                    int(qsl_slice[0].item()) == 0
+                    and bool((diffs >= 0).all().item())
+                    and int(qsl_slice[-1].item()) <= num_input_tokens
+                )
 
         # Prefer _seq_lens_cpu (always available, updated during draft
         # iterations) over seq_lens_cpu (None in async spec decode mode).
@@ -715,6 +770,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,
+            cum_query_lens_monotonic=cum_query_lens_monotonic,
             **parallel_metadata,
         )
         (
@@ -1330,10 +1386,15 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     # Return `ql_nope`, `q_pe`
     def _q_proj_and_k_up_proj(self, x):
+        q_raw = (
+            apply_prepared_w8a8_linear(self.q_proj, x)
+            if isinstance(x, PreparedLinearInput)
+            else self.q_proj(x)[0]
+        )
         q_nope, q_pe = (
-            self.q_proj(x)[0]
-            .view(-1, self.local_num_heads, self.qk_head_dim)
-            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+            q_raw.view(-1, self.local_num_heads, self.qk_head_dim).split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
         )
 
         if (
@@ -1674,18 +1735,34 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
-        output = DeviceOperator.execute_sparse_flash_attention_process(
-            self,
-            ql_nope,
-            q_pe,
-            kv_cache,
-            topk_indices,
-            attn_metadata,
-            actual_seq_lengths_query,
-            actual_seq_lengths_key,
-            block_table=block_table,
-        )
-        if self.qk_rope_head_dim == 0:
+        skip_tail_opt = bool(self.qk_rope_head_dim == 0 and is_mla_epilogue_quant_opt_enabled())
+        if skip_tail_opt:
+            output, zero_tailed = DeviceOperator.execute_sparse_flash_attention_process(
+                self,
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table=block_table,
+                return_zero_tailed=True,
+            )
+        else:
+            zero_tailed = False
+            output = DeviceOperator.execute_sparse_flash_attention_process(
+                self,
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table=block_table,
+            )
+        if self.qk_rope_head_dim == 0 and not zero_tailed:
             # As in floating NoPE, graph-capacity rows may be unwritten by the kernel.
             assert isinstance(output, torch.Tensor)
             valid = torch.arange(ql_nope.shape[0], device=ql_nope.device) < actual_seq_lengths_query[-1]
@@ -2024,6 +2101,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         early_indices = early_done = None
         main_stream = indexer_stream = None
         forked_indexer = False
+        q_c_prepared: PreparedLinearInput | None = None
         if fused_type != PreprocessType.NATIVE:
             # Keep the raw hidden states for the indexer's k path: the fused
             # preprocess below returns new tensors and does not modify this
@@ -2067,6 +2145,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
             q_c = self.q_a_layernorm(q_c)
+            q_c_prepared = prepare_shared_qc_quant(self, q_c)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2078,7 +2157,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # Wait before the first main or indexer cache access.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            if (
+            can_fork_indexer = (
                 type(self) is AscendSFAImpl
                 and self.qk_rope_head_dim == 0
                 and self.enable_sparse_sfa_c8
@@ -2097,24 +2176,32 @@ class AscendSFAImpl(MLAAttentionImpl):
                 and indexer_attn_metadata.query_metadata is None
                 and not parallel_context.gather_full_o_proj
                 and self._get_indexer_attn_q_gather_handle(attn_metadata) is None
-            ):
+                and self._can_fork_kpool_indexer_order_safe()
+            )
+            if can_fork_indexer:
                 # Both connector waits precede the fork. With no context parallelism,
                 # prefill, or query gather, the key-pool indexer only accesses its own caches.
                 indexer_stream = index_stream(hidden_states.device)
                 if indexer_stream is not None:
                     self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+                    indexer_q_c_fork: torch.Tensor | PreparedLinearInput = (
+                        q_c_prepared
+                        if (q_c_prepared is not None and is_audited_kpool_indexer_ready(self.indexer, need_wq_b=True))
+                        else q_c
+                    )
                     main_stream = torch.npu.current_stream(hidden_states.device)
                     inputs_ready = main_stream.record_event()
                     hidden_states.record_stream(indexer_stream)
-                    q_c.record_stream(indexer_stream)
-                    k_hidden_states.record_stream(indexer_stream)
+                    record_qc_stream(indexer_q_c_fork, indexer_stream)
+                    if k_hidden_states is not hidden_states:
+                        k_hidden_states.record_stream(indexer_stream)
                     forked_indexer = True
                     try:
                         with npu_stream_switch(indexer_stream):
                             indexer_stream.wait_event(inputs_ready)
                             early_indices = self.indexer(
                                 hidden_states,
-                                q_c,
+                                indexer_q_c_fork,
                                 k_hidden_states,
                                 indexer_attn_metadata,
                                 compute_topk=True,
@@ -2123,7 +2210,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                             early_done = indexer_stream.record_event()
                         if early_indices is not None:
                             early_indices.record_stream(main_stream)
-                    except Exception:
+                    except BaseException:
                         main_stream.wait_stream(indexer_stream)
                         raise
             try:
@@ -2147,7 +2234,12 @@ class AscendSFAImpl(MLAAttentionImpl):
                     parallel_context.gather_full_o_proj,
                 )
 
-                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+                q_proj_in: torch.Tensor | PreparedLinearInput = (
+                    q_c_prepared
+                    if (q_c_prepared is not None and is_w8a8_int8_prepared_linear_eligible(self.q_proj))
+                    else q_c
+                )
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_proj_in)
                 if self.qk_rope_head_dim:
                     q_pe = self.rope_single(q_pe, cos, sin)
                 self._record_query_gather_context(
@@ -2170,7 +2262,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     attn_metadata,
                     parallel_context.gather_full_o_proj,
                 )
-            except Exception:
+            except BaseException:
                 if forked_indexer and main_stream is not None and indexer_stream is not None:
                     main_stream.wait_stream(indexer_stream)
                 raise
@@ -2195,12 +2287,22 @@ class AscendSFAImpl(MLAAttentionImpl):
                 topk_indices = early_indices
             else:
                 self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+                indexer_compute_topk = not self.skip_topk and has_local_query
+                indexer_q_c = (
+                    q_c_prepared
+                    if (
+                        q_c_prepared is not None
+                        and indexer_compute_topk
+                        and is_audited_kpool_indexer_ready(self.indexer, need_wq_b=True)
+                    )
+                    else q_c
+                )
                 topk_indices = self.indexer(
                     hidden_states,
-                    q_c,
+                    indexer_q_c,
                     k_hidden_states,
                     indexer_attn_metadata,
-                    compute_topk=not self.skip_topk and has_local_query,
+                    compute_topk=indexer_compute_topk,
                     attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
                 )
             if self.skip_topk:
@@ -2261,6 +2363,37 @@ class AscendSFAImpl(MLAAttentionImpl):
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output
+
+    def _can_fork_kpool_indexer_order_safe(self) -> bool:
+        """Keep sequential order if hooks or overrides could observe forked execution order."""
+        inst_dict = self.__dict__
+        for attr_name, orig_fn in _ORIG_SFA_FORK_METHODS.items():
+            if attr_name in inst_dict or getattr(AscendSFAImpl, attr_name, None) is not orig_fn:
+                return False
+        for mod in (
+            getattr(self, "q_proj", None),
+            getattr(self, "kv_a_layernorm", None),
+            getattr(self, "indexer", None),
+            getattr(getattr(self, "indexer", None), "impl", None),
+            getattr(getattr(getattr(self, "indexer", None), "impl", None), "wq_b", None),
+        ):
+            if mod is not None and _has_forward_hooks_or_override(mod):
+                return False
+        return True
+
+
+_ORIG_SFA_FORK_METHODS = {
+    name: getattr(AscendSFAImpl, name)
+    for name in (
+        "exec_kv",
+        "_prepare_kv_for_parallel",
+        "_q_proj_and_k_up_proj",
+        "_record_query_gather_context",
+        "_store_parallel_kv",
+        "_prepare_indexer_metadata",
+    )
+}
+register_sfa_impl_class(AscendSFAImpl)
 
 
 def turboquant_kv_rmsnorm_rope(

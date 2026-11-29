@@ -33,7 +33,9 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_mla_epilogue_quant_opt import register_indexer_wrapper_class
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 
 
 class IndexerWrapper(nn.Module):
@@ -100,7 +102,7 @@ class IndexerWrapper(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        q_c: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
         k_hidden_states: torch.Tensor,
         indexer_metadata: AttentionMetadata,
         compute_topk: bool = True,
@@ -114,6 +116,9 @@ class IndexerWrapper(nn.Module):
             compute_topk,
             attn_q_gather_handle=attn_q_gather_handle,
         )
+
+
+register_indexer_wrapper_class(IndexerWrapper)
 
 
 class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):

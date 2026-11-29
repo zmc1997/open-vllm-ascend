@@ -120,6 +120,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # on Ascend 910C vector cores for small token batches (S <= 8).
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_FUSED_HC_AIV": lambda: _strict_binary_env("VLLM_ASCEND_FUSED_HC_AIV", "0"),
+    # Opt-in: reuse zero-tailed sparse flash attention outputs and share
+    # normalized query int8 dynamic quantization across q_proj and indexer.wq_b.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_MLA_EPILOGUE_QUANT_OPT": lambda: _strict_binary_env("VLLM_ASCEND_MLA_EPILOGUE_QUANT_OPT", "0"),
 }
 
 # end-env-vars-definition

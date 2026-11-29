@@ -71,6 +71,7 @@ class TestEnvVariables(TestBase):
             "VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV",
             "VLLM_ASCEND_SFA_NOPE512",
             "VLLM_ASCEND_FUSED_HC_AIV",
+            "VLLM_ASCEND_MLA_EPILOGUE_QUANT_OPT",
         )
         for name in strict_binary_vars:
             original_val = os.environ.pop(name, None)
