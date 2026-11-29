@@ -98,6 +98,13 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_conv1d_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_conv1d_binding.cpp)
 
+  ascendc_library(glm5next_kpool_direct_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/kpool_direct_a3.cpp
+  )
+  target_link_options(glm5next_kpool_direct_kernels PRIVATE "-Wl,-Bsymbolic")
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_kpool_direct_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/kpool_direct_binding.cpp)
+
 endif()
 
 include_directories(

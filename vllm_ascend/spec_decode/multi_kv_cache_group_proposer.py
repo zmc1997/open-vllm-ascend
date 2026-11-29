@@ -13,7 +13,11 @@ from vllm.v1.spec_decode.utils import PADDING_SLOT_ID
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata, AscendIndexerKPoolTailMetadata
+from vllm_ascend.attention.indexer_kpool import (
+    AscendIndexerKPoolMetadata,
+    AscendIndexerKPoolMetadataBuilder,
+    AscendIndexerKPoolTailMetadata,
+)
 from vllm_ascend.spec_decode.eagle_proposer import AscendEagleProposer
 
 _MULTI_KV_CACHE_GROUP_MTP_MODEL_TYPES = {"glm5_next_mtp"}
@@ -268,9 +272,15 @@ class AscendMultiKVCacheGroupMTPProposer(AscendEagleProposer):
             )
             builder = attn_group.get_metadata_builder()
             if draft_index > 0 and not self._is_cache_only_draft_attn_group(attn_group):
-                attn_metadata = builder.build_for_drafting(group_common_metadata, draft_index)
+                builder_kwargs: dict[str, Any] = {}
+                if isinstance(builder, AscendIndexerKPoolMetadataBuilder):
+                    builder_kwargs["_graph_capture"] = True
+                attn_metadata = builder.build_for_drafting(group_common_metadata, draft_index, **builder_kwargs)
             else:
-                attn_metadata = builder.build_for_graph_capture(group_common_metadata, AscendAttentionState.DecodeOnly)
+                attn_metadata = builder.build_for_graph_capture(
+                    group_common_metadata,
+                    AscendAttentionState.DecodeOnly,
+                )
             for layer_name in attn_group.layer_names:
                 per_layer_attn_metadata[layer_name] = attn_metadata
         return per_layer_attn_metadata

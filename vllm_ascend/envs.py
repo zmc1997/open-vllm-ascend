@@ -95,6 +95,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # update kernel for GLM-5.3-Flash linear attention speculative decoding.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_DIRECT_CONV1D_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_CONV1D_AIV", "0"),
+    # Opt-in: enable the Ascend 910C vector-core key-pool compression and cache
+    # write kernel (retaining stock pool_key_indexer_nonempty for top-k).
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_INDEXER_KPOOL_DIRECT": lambda: _strict_binary_env("VLLM_ASCEND_INDEXER_KPOOL_DIRECT", "0"),
 }
 
 # end-env-vars-definition

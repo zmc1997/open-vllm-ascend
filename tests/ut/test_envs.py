@@ -65,6 +65,7 @@ class TestEnvVariables(TestBase):
             "VLLM_ASCEND_KVPOOL_RANGE_DEBUG",
             "VLLM_ASCEND_KDA_FG_BMM",
             "VLLM_ASCEND_DIRECT_CONV1D_AIV",
+            "VLLM_ASCEND_INDEXER_KPOOL_DIRECT",
         )
         for name in strict_binary_vars:
             original_val = os.environ.pop(name, None)

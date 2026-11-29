@@ -28,7 +28,14 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
     get_storage_block_size,
 )
+from vllm_ascend.attention.glm53_index_stream import index_stream
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.models.glm5next.kv_cache import Glm5NextIndexerCache, Glm5NextTailCache
+from vllm_ascend.ops.kpool_direct_a3 import (
+    is_kpool_direct_enabled,
+    prepare_kpool_direct_ready,
+    try_direct_keypool_compress_and_write,
+)
 from vllm_ascend.utils import _round_up, enable_dsa_cp
 
 GLM5_NEXT_SFA_KERNEL_BLOCK_SIZE = 128
@@ -43,6 +50,10 @@ class AscendIndexerKPoolQueryMetadata:
     num_actual_tokens: int
     seq_lens: torch.Tensor
     pool_tail: torch.Tensor
+    safe_cum_query_lens: torch.Tensor | None = None
+    safe_seq_lens: torch.Tensor | None = None
+    safe_tails: torch.Tensor | None = None
+    safe_block_table: torch.Tensor | None = None
 
 
 @dataclass
@@ -67,6 +78,10 @@ class AscendIndexerKPoolMetadata:
     keypool_state_table: torch.Tensor | None = None
     keypool_start_offsets: torch.Tensor | None = None
     pooled_slot_mapping: torch.Tensor | None = None
+    safe_cum_query_lens: torch.Tensor | None = None
+    safe_seq_lens: torch.Tensor | None = None
+    safe_tails: torch.Tensor | None = None
+    safe_block_table: torch.Tensor | None = None
 
 
 @dataclass
@@ -142,6 +157,42 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         self._captured_state_tables: dict[tuple[int, int, int], torch.Tensor] = {}
         self._state_table_scratch: dict[int, torch.Tensor] = {}
         self._state_table_shapes: dict[int, tuple[int, int]] = {}
+        # Bound persistent safe nonempty table rows by max(max_num_seqs, max_graph_capture_reqs)
+        # rather than max_num_batched_tokens to avoid oversized block-table staging allocations.
+        cg_sizes = getattr(vllm_config.compilation_config, "cudagraph_capture_sizes", None) or ()
+        max_cg_reqs = max((int(s) for s in cg_sizes), default=0)
+        self._max_safe_nonempty_reqs = min(
+            self._max_num_metadata_reqs,
+            max(int(scheduler_config.max_num_seqs), max_cg_reqs, 1),
+        )
+        # Isolated per-step (slot_mapping.data_ptr()) persistent buffers for in-place nonempty guard.
+        # Captured step/width keys are tracked separately so toggling OFF only refreshes buffers
+        # referenced by an already-captured static graph.
+        self._safe_nonempty_vecs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._safe_nonempty_tables: dict[tuple[int, int], torch.Tensor] = {}
+        self._captured_safe_nonempty_keys: set[tuple[int, int]] = set()
+
+    def _get_safe_nonempty_buffers(
+        self, common_attn_metadata: CommonAttentionMetadata, table_cols: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = common_attn_metadata.slot_mapping.data_ptr()
+        reqs = self._max_safe_nonempty_reqs
+        vecs = self._safe_nonempty_vecs.get(key)
+        if vecs is None:
+            with torch.inference_mode(False), torch.no_grad():
+                vecs = (
+                    torch.empty(reqs, dtype=torch.int64, device=self.device),
+                    torch.empty(reqs, dtype=torch.int64, device=self.device),
+                    torch.empty(reqs, dtype=torch.int64, device=self.device),
+                )
+            self._safe_nonempty_vecs[key] = vecs
+        table_key = (key, table_cols)
+        table = self._safe_nonempty_tables.get(table_key)
+        if table is None:
+            with torch.inference_mode(False), torch.no_grad():
+                table = torch.empty((reqs, table_cols), dtype=torch.int32, device=self.device)
+            self._safe_nonempty_tables[table_key] = table
+        return vecs[0], vecs[1], vecs[2], table
 
     def _build_query_metadata(
         self, common: CommonAttentionMetadata, positions: torch.Tensor
@@ -224,7 +275,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         fast_build: bool = False,
         **kwargs,
     ) -> AscendIndexerKPoolMetadata:
-        graph_capture = kwargs.pop("_graph_capture", False)
+        graph_capture = bool(kwargs.pop("_graph_capture", False))
+        skip_topk = bool(kwargs.pop("skip_topk", False))
         del common_prefix_len, fast_build, kwargs
         num_reqs = common_attn_metadata.num_reqs
         num_input_tokens = common_attn_metadata.num_input_tokens
@@ -235,7 +287,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         )
         if num_source_tokens < common_attn_metadata.num_actual_tokens:
             raise ValueError("KPool positions and slot mapping must cover every actual token.")
-        from vllm_ascend.ops.triton.glm5_next_cann_keypool import build_keypool_metadata  # type: ignore[import-untyped]
+        _cann_kp_mod = import_module("vllm_ascend.ops.triton.glm5_next_cann_keypool")
+        build_keypool_metadata = _cann_kp_mod.build_keypool_metadata
 
         state_table = self._get_state_table(common_attn_metadata, graph_capture)
         query_metadata = self._build_query_metadata(common_attn_metadata, buffers.positions[:num_cache_tokens])
@@ -259,6 +312,82 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             local_start=self.dsa_cp_rank * (num_cache_tokens // self.dsa_cp_size),
         )
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        enabled = is_kpool_direct_enabled()
+        step_key = common_attn_metadata.slot_mapping.data_ptr()
+        table_cols = int(block_table.shape[1]) if block_table.ndim == 2 else 0
+        # Keep refreshing in-place only if enabled (and top-k active) OR an earlier ON graph
+        # capture actually bound this (step_key, table_cols) buffer.
+        has_captured_safe = (step_key, table_cols) in self._captured_safe_nonempty_keys
+        need_safe_refresh = (enabled and not skip_topk) or has_captured_safe
+        safe_ends = safe_seq = safe_tails = safe_table = None
+        build_safe_nonempty_metadata = getattr(_cann_kp_mod, "build_safe_nonempty_metadata", None)
+        if (
+            need_safe_refresh
+            and build_safe_nonempty_metadata is not None
+            and 0 < num_reqs <= self._max_safe_nonempty_reqs
+            and num_cache_tokens > 0
+            and block_table.ndim == 2
+            and block_table.shape[0] >= num_reqs
+            and table_cols > 0
+        ):
+            copy_cols = table_cols
+            if not graph_capture and table_cols > 1:
+                seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu", None)
+                if seq_lens_cpu is None:
+                    seq_lens_cpu = getattr(common_attn_metadata, "_seq_lens_cpu", None)
+                max_seq_len = int(getattr(common_attn_metadata, "max_seq_len", 0) or 0)
+                if seq_lens_cpu is not None and seq_lens_cpu.numel() >= num_reqs and max_seq_len > 0:
+                    if (
+                        isinstance(seq_lens_cpu, torch.Tensor)
+                        and seq_lens_cpu.device.type == "cpu"
+                        and seq_lens_cpu.ndim == 1
+                        and seq_lens_cpu.dtype in (torch.int32, torch.int64)
+                        and not seq_lens_cpu.is_neg()
+                        and not seq_lens_cpu.is_conj()
+                    ):
+                        seq_np = seq_lens_cpu.detach().numpy()
+                        seq_max = int(seq_np[0]) if num_reqs == 1 else int(seq_np[:num_reqs].max())
+                    else:
+                        seq_max = int(seq_lens_cpu[:num_reqs].max().item())
+                    max_raw_seq_len = max(max_seq_len, seq_max)
+                    page_tokens = min(self.logical_block_size, self.kernel_row_block_size * self.compress_ratio)
+                    if page_tokens > 0 and max_raw_seq_len > 0:
+                        copy_cols = max(1, min((max_raw_seq_len + page_tokens - 1) // page_tokens, table_cols))
+            se_buf, ss_buf, st_buf, tbl_buf = self._get_safe_nonempty_buffers(common_attn_metadata, table_cols)
+            if graph_capture and enabled and not skip_topk:
+                self._captured_safe_nonempty_keys.add((step_key, table_cols))
+            if query_metadata is not None:
+                if query_metadata.positions.numel() > 0:
+                    q_se, q_ss, q_st, q_tbl = build_safe_nonempty_metadata(
+                        query_metadata.cum_query_lens,
+                        query_metadata.seq_lens,
+                        query_metadata.pool_tail,
+                        block_table,
+                        se_buf,
+                        ss_buf,
+                        st_buf,
+                        tbl_buf,
+                        copy_cols=copy_cols,
+                    )
+                    if enabled and not skip_topk:
+                        query_metadata.safe_cum_query_lens = q_se
+                        query_metadata.safe_seq_lens = q_ss
+                        query_metadata.safe_tails = q_st
+                        query_metadata.safe_block_table = q_tbl
+            else:
+                out_se, out_ss, out_st, out_tbl = build_safe_nonempty_metadata(
+                    cum_query_lens,
+                    seq_lens,
+                    pool_tail,
+                    block_table,
+                    se_buf,
+                    ss_buf,
+                    st_buf,
+                    tbl_buf,
+                    copy_cols=copy_cols,
+                )
+                if enabled and not skip_topk:
+                    safe_ends, safe_seq, safe_tails, safe_table = out_se, out_ss, out_st, out_tbl
         return AscendIndexerKPoolMetadata(
             block_table=block_table,
             slot_mapping=slot_mapping,
@@ -278,6 +407,10 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             keypool_state_table=state_table,
             keypool_start_offsets=buffers.start_offsets[:num_reqs],
             query_metadata=query_metadata,
+            safe_cum_query_lens=safe_ends,
+            safe_seq_lens=safe_seq,
+            safe_tails=safe_tails,
+            safe_block_table=safe_table,
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendIndexerKPoolMetadata:
@@ -538,12 +671,67 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     def num_cache_tensors(self) -> int:
         return 1
 
+    @staticmethod
+    def _can_inplace_update(existing: torch.Tensor | None, src: torch.Tensor | None) -> bool:
+        return (
+            existing is not None
+            and src is not None
+            and existing.device == src.device
+            and existing.dtype == src.dtype
+            and existing.shape == src.shape
+            and existing.is_contiguous()
+            and not existing.is_inference()
+            and existing.data_ptr() != src.data_ptr()
+        )
+
     def process_weights_after_loading(self) -> None:
-        self._key_weight = self.wk_weights_proj.weight[: self.head_dim].detach().contiguous()
-        self._gate_weight = self.index_kpool_compress_gate.detach().to(self._key_weight.dtype).contiguous()
-        self._head_weight_f32 = self.wk_weights_proj.weight[self.head_dim :].detach().float().contiguous()
-        self._norm_weight_f32 = self.k_norm.weight.detach().float() if self.k_norm.weight is not None else None
-        self._norm_bias_f32 = self.k_norm.bias.detach().float() if self.k_norm.bias is not None else None
+        buf_names = (
+            "_key_weight",
+            "_gate_weight",
+            "_head_weight_f32",
+            "_norm_weight_f32",
+            "_norm_bias_f32",
+        )
+        # Order in-place reloads after any pending indexer side-stream reads on the same device
+        # via a stream-scoped event wait (avoiding a full device-wide synchronize per layer).
+        existing_npu_devs: set[torch.device] = set()
+        for attr in buf_names:
+            existing = getattr(self, attr, None)
+            if isinstance(existing, torch.Tensor) and existing.device.type == "npu":
+                existing_npu_devs.add(existing.device)
+        for dev in existing_npu_devs:
+            idx_stream = index_stream(dev, allow_create=False)
+            cur_stream = torch.npu.current_stream(dev)
+            if idx_stream is not None and idx_stream != cur_stream:
+                cur_stream.wait_event(idx_stream.record_event())
+
+        key_src = self.wk_weights_proj.weight[: self.head_dim].detach().contiguous()
+        gate_src = self.index_kpool_compress_gate.detach().to(key_src.dtype).contiguous()
+        head_f32_src = self.wk_weights_proj.weight[self.head_dim :].detach().float().contiguous()
+        norm_w_src = self.k_norm.weight.detach().float().contiguous() if self.k_norm.weight is not None else None
+        norm_b_src = self.k_norm.bias.detach().float().contiguous() if self.k_norm.bias is not None else None
+
+        # Keep every graph-captured derived weight buffer at a stable address across compatible
+        # reloads while keeping them registered non-persistent buffers for sleep(level=2).
+        updates = (
+            ("_key_weight", key_src),
+            ("_gate_weight", gate_src),
+            ("_head_weight_f32", head_f32_src),
+            ("_norm_weight_f32", norm_w_src),
+            ("_norm_bias_f32", norm_b_src),
+        )
+        with torch.inference_mode(False), torch.no_grad():
+            for attr, src in updates:
+                if src is None:
+                    setattr(self, attr, None)
+                    continue
+                existing = getattr(self, attr, None)
+                if self._can_inplace_update(existing, src):
+                    existing.copy_(src)
+                else:
+                    setattr(self, attr, src.detach().clone().contiguous())
+        if is_kpool_direct_enabled():
+            prepare_kpool_direct_ready(self._key_weight.device)
 
     @staticmethod
     def _bound_cache(layer: Any) -> torch.Tensor:
@@ -622,6 +810,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
+            self._pool_key_indexer_raw = torch.ops.cann_ops_transformer.pool_key_indexer
             self._pool_key_indexer = partial(
                 adapters.pool_key_indexer_nonempty,
                 torch.ops.cann_ops_transformer.pool_key_indexer,
@@ -697,41 +886,61 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         # Keep history separate: CANN can save the tail before other cores
         # finish reading history. Whole-pool shifts preserve the pooling result.
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
-        state = self._prepare_keypool_state(tail_cache, indexer_metadata.start_pos, tail_metadata, self.index_kpool)
-        pooled_key = self._key_pool(
+        allow_shared_page_backing = isinstance(self.k_cache, Glm5NextIndexerCache) and isinstance(
+            self.tail_cache, Glm5NextTailCache
+        )
+        used_direct_kp = try_direct_keypool_compress_and_write(
             hidden_states,
             self._key_weight,
             self._gate_weight,
             self.index_kpool_compress_ape,
-            state,
-            indexer_metadata.keypool_state_table,
-            indexer_metadata.keypool_start_offsets,
-            norm_weight=self._norm_weight_f32,
-            norm_bias=self._norm_bias_f32,
-            cu_seqlens=indexer_metadata.query_start_loc,
-            cmp_ratio=self.index_kpool,
-            norm_eps=norm_eps,
-        )
-        tail_key = tail_gate = None
-        if tail_metadata.cann_inputs.retained_indices is not None:
-            # Re-project the live MTP rollback window missing from CANN state.
-            tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key = F.linear(tail_hidden, self._key_weight).float()
-            if self._norm_weight_f32 is not None:
-                tail_key = F.layer_norm(
-                    tail_key, (self.head_dim,), self._norm_weight_f32, self._norm_bias_f32, norm_eps
-                )
-            tail_gate = F.linear(tail_hidden, self._gate_weight).float()
-        self._write_keypool_caches(
+            self._norm_weight_f32,
+            self._norm_bias_f32,
             tail_cache,
             indexer_cache,
-            tail_key,
-            tail_gate,
-            pooled_key,
             indexer_metadata,
             tail_metadata,
-            state,
+            pool_size=self.index_kpool,
+            head_dim=self.head_dim,
+            norm_eps=norm_eps,
+            allow_shared_page_backing=allow_shared_page_backing,
         )
+        if not used_direct_kp:
+            state = self._prepare_keypool_state(tail_cache, indexer_metadata.start_pos, tail_metadata, self.index_kpool)
+            pooled_key = self._key_pool(
+                hidden_states,
+                self._key_weight,
+                self._gate_weight,
+                self.index_kpool_compress_ape,
+                state,
+                indexer_metadata.keypool_state_table,
+                indexer_metadata.keypool_start_offsets,
+                norm_weight=self._norm_weight_f32,
+                norm_bias=self._norm_bias_f32,
+                cu_seqlens=indexer_metadata.query_start_loc,
+                cmp_ratio=self.index_kpool,
+                norm_eps=norm_eps,
+            )
+            tail_key = tail_gate = None
+            if tail_metadata.cann_inputs.retained_indices is not None:
+                # Re-project the live MTP rollback window missing from CANN state.
+                tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
+                tail_key = F.linear(tail_hidden, self._key_weight).float()
+                if self._norm_weight_f32 is not None:
+                    tail_key = F.layer_norm(
+                        tail_key, (self.head_dim,), self._norm_weight_f32, self._norm_bias_f32, norm_eps
+                    )
+                tail_gate = F.linear(tail_hidden, self._gate_weight).float()
+            self._write_keypool_caches(
+                tail_cache,
+                indexer_cache,
+                tail_key,
+                tail_gate,
+                pooled_key,
+                indexer_metadata,
+                tail_metadata,
+                state,
+            )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
             return None
@@ -745,20 +954,50 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
         assert q_values is not None and weights is not None
         query = q_values.to(indexer_cache.dtype)
-        indices, _ = self._pool_key_indexer(
-            query,
-            indexer_cache,
-            weights.to(torch.bfloat16),
-            query_metadata.pool_tail,
-            actual_seq_q=query_metadata.cum_query_lens,
-            actual_seq_k=query_metadata.seq_lens,
-            block_table=indexer_metadata.block_table,
-            layout_q="TND",
-            layout_k="PA_BBND",
-            topk=self.topk_tokens,
-            pool_size=self.index_kpool,
-            mask_mode=3,
-        )
+        safe_ends = getattr(query_metadata, "safe_cum_query_lens", None)
+        safe_lens = getattr(query_metadata, "safe_seq_lens", None)
+        safe_tails = getattr(query_metadata, "safe_tails", None)
+        safe_table = getattr(query_metadata, "safe_block_table", None)
+        if (
+            is_kpool_direct_enabled()
+            and safe_ends is not None
+            and safe_lens is not None
+            and safe_tails is not None
+            and safe_table is not None
+            and safe_table.is_contiguous()
+            and safe_table.shape[0] == safe_ends.numel()
+            and num_tokens >= 1
+            and query.shape[0] >= 1
+        ):
+            indices, _ = self._pool_key_indexer_raw(
+                query,
+                indexer_cache,
+                weights.to(torch.bfloat16),
+                safe_tails,
+                actual_seq_q=safe_ends,
+                actual_seq_k=safe_lens,
+                block_table=safe_table,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                topk=self.topk_tokens,
+                pool_size=self.index_kpool,
+                mask_mode=3,
+            )
+        else:
+            indices, _ = self._pool_key_indexer(
+                query,
+                indexer_cache,
+                weights.to(torch.bfloat16),
+                query_metadata.pool_tail,
+                actual_seq_q=query_metadata.cum_query_lens,
+                actual_seq_k=query_metadata.seq_lens,
+                block_table=indexer_metadata.block_table,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                topk=self.topk_tokens,
+                pool_size=self.index_kpool,
+                mask_mode=3,
+            )
         return self._pack_keypool_indices(
             indices, query_metadata, self.topk_tokens, self.index_kpool, self.topk_indices_buffer
         )

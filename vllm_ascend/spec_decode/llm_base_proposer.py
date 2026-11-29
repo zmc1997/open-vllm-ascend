@@ -46,6 +46,7 @@ from vllm_ascend import utils as ascend_utils
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, set_ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper, update_full_graph_params
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
@@ -927,10 +928,13 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                                 **extra_attn_metadata_args,
                             )
                         else:
+                            builder_kwargs = dict(extra_attn_metadata_args)
+                            if isinstance(builder, AscendIndexerKPoolMetadataBuilder):
+                                builder_kwargs["_graph_capture"] = True
                             attn_metadata_eagle = builder.build_for_drafting(
                                 common_attn_metadata,
                                 draft_index,
-                                **extra_attn_metadata_args,
+                                **builder_kwargs,
                             )
                         for layer_name in attn_group.layer_names:
                             per_layer_attn_metadata[layer_name] = attn_metadata_eagle
