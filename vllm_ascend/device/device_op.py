@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.attention.sfa_nope512_a3 import try_sfa_nope512_a3
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
@@ -598,10 +599,25 @@ class BaseDeviceAdaptor:
         sparse_mode: int = 3,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
+        if not return_lse and qk_rope_head_dim == 0:
+            fast_out = try_sfa_nope512_a3(
+                sfa_impl=sfa_impl,
+                ql_nope=ql_nope,
+                q_pe=q_pe,
+                kv=kv,
+                block_table=block_table,
+                topk_indices=topk_indices,
+                actual_seq_lengths_query=actual_seq_lengths_query,
+                actual_seq_lengths_key=actual_seq_lengths_key,
+                sparse_mode=sparse_mode,
+                return_lse=return_lse,
+            )
+            if fast_out is not None:
+                return fast_out
         # torch.cat allocates a fresh contiguous output, so no extra
         # .contiguous() pass is needed here.
         query = torch.cat([ql_nope, q_pe], dim=-1)
-        qk_rope_head_dim = getattr(sfa_impl, "qk_rope_head_dim", q_pe.shape[-1])
         if return_lse or qk_rope_head_dim == 0:
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 query=query,

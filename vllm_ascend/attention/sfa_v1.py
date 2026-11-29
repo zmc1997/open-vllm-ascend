@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import select_common_block_size
 
+import vllm_ascend.envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1739,6 +1740,21 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert k_pe is not None
             assert k_nope is not None
             assert knope_scale is not None
+            if (
+                ascend_envs.VLLM_ASCEND_SFA_NOPE512
+                and self.qk_rope_head_dim == 0
+                and self.enable_sparse_sfa_c8
+                and not self.enable_sparse_sfa_turboquant
+                and kv_cache is not None
+                and self.sfa_qsfa_packed_kv_head_dim == 528
+            ):
+                from vllm_ascend.attention.glm53_nope_cache_store import try_store_nope_packed_c8
+                from vllm_ascend.attention.sfa_nope512_a3 import is_sfa_nope512_a3_device
+
+                if is_sfa_nope512_a3_device(k_nope.device) and try_store_nope_packed_c8(
+                    k_nope, knope_scale, slot_mapping_sfa, kv_cache[0]
+                ):
+                    return k_pe, k_nope
             packed_kv = torch.cat(
                 [
                     k_nope.view(-1, k_nope.shape[-1]),

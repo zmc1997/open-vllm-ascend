@@ -112,6 +112,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # attention state update kernel.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV", "0"),
+    # Opt-in: enable the Ascend 910C mixed-core 512-dim non-rotary quantized
+    # sparse flash attention kernel.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_SFA_NOPE512": lambda: _strict_binary_env("VLLM_ASCEND_SFA_NOPE512", "0"),
     # Opt-in: fuse GLM-5.3-Flash hyper-connection residual mixing and RMSNorm
     # on Ascend 910C vector cores for small token batches (S <= 8).
     # Default: 0 (disabled). Valid values: 0 or 1.
