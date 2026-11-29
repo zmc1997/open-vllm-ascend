@@ -108,6 +108,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # write kernel (retaining stock pool_key_indexer_nonempty for top-k).
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_INDEXER_KPOOL_DIRECT": lambda: _strict_binary_env("VLLM_ASCEND_INDEXER_KPOOL_DIRECT", "0"),
+    # Opt-in: enable the Ascend 910C vector-core value-striped recurrent linear
+    # attention state update kernel.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_RECURRENT_KDA_AIV", "0"),
     # Opt-in: fuse GLM-5.3-Flash hyper-connection residual mixing and RMSNorm
     # on Ascend 910C vector cores for small token batches (S <= 8).
     # Default: 0 (disabled). Valid values: 0 or 1.

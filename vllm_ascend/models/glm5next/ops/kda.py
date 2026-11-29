@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm_ascend.models.glm5next.ops.direct_recurrent_kda_a3 import try_direct_recurrent_kda
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
@@ -25,12 +26,36 @@ def recurrent_kda(
     lower_bound,
     num_accepted_tokens=None,
     output_buffer=None,
+    max_seq_len_per_req=None,
 ):
     """Update the selected VK state slots, including MTP rejection rollback."""
     num_seqs = cu_seqlens.numel() - 1
-    state_indices = state_indices[:num_seqs]
+    if state_indices.dim() >= 2:
+        state_indices = state_indices[:num_seqs]
+    elif state_indices.dim() == 1:
+        keep_len = max(num_seqs, int(q.shape[1]))
+        if state_indices.shape[0] > keep_len:
+            state_indices = state_indices[:keep_len]
     if num_accepted_tokens is not None:
         num_accepted_tokens = num_accepted_tokens[:num_seqs]
+    direct = try_direct_recurrent_kda(
+        q,
+        k,
+        v,
+        raw_gate,
+        raw_beta,
+        state,
+        cu_seqlens,
+        state_indices,
+        a_log,
+        dt_bias,
+        lower_bound=lower_bound,
+        num_accepted_tokens=num_accepted_tokens,
+        output_buffer=output_buffer,
+        max_seq_len_per_req=max_seq_len_per_req,
+    )
+    if direct is not None:
+        return direct
     output = run_recurrent_kda(
         q,
         k,

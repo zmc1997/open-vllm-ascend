@@ -1135,6 +1135,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 lower_bound,
                 num_accepted_tokens,
                 output_buffer=core_attn_out if direct_spec else None,
+                max_seq_len_per_req=getattr(attn_metadata_narrowed, "spec_max_seq_len_per_req", None),
             )
             if not direct_spec:
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
@@ -1160,6 +1161,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.dt_bias,
                 lower_bound,
                 output_buffer=core_attn_out if direct_output else None,
+                max_seq_len_per_req=getattr(metadata, "non_spec_decode_max_seq_len_per_req", None),
             )
         if metadata.num_prefills > 0:
             prefill_output = chunk_kda(
