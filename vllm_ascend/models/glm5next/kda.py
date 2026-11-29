@@ -514,7 +514,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         direct_output = (
             not use_spec and attn_metadata_narrowed.num_prefills == 0 and attn_metadata_narrowed.num_decodes > 0
         )
-        if not direct_output:
+        # Pure speculative verification batches have contiguous identity token order
+        # (0..N-1) and no non-speculative tokens, so recurrent_kda writes directly
+        # into core_attn_out (including trailing zeroed padding) without index_copy_.
+        direct_spec = (
+            use_spec
+            and q_ns is None
+            and (non_spec_token_indx is None or non_spec_token_indx.numel() == 0)
+            and spec_token_indx is not None
+            and spec_token_indx.numel() == q_spec.shape[0]
+        )
+        if not direct_output and not direct_spec:
             core_attn_out.zero_()
         if use_spec:
             spec_output = recurrent_kda(
@@ -530,8 +540,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.dt_bias,
                 lower_bound,
                 num_accepted_tokens,
+                output_buffer=core_attn_out if direct_spec else None,
             )
-            core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
+            if not direct_spec:
+                core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector("", [])
