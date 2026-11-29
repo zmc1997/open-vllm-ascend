@@ -6,6 +6,11 @@ from types import SimpleNamespace
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.direct_meta_aiv import (
+    try_direct_keypool_meta,
+    try_direct_keypool_tail,
+)
+
 
 @triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
 def _write_keypool_caches_kernel(
@@ -299,6 +304,42 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio, *, q
     # pointers backed by allocated storage without adding a device operation.
     source_positions = common.positions if source else buffers.positions
     source_slots = common.slot_mapping if source else buffers.slot_mapping
+    if (
+        query_metadata is None
+        and try_direct_keypool_meta(
+            common.query_start_loc,
+            common.seq_lens,
+            source_positions,
+            source_slots,
+            buffers.positions,
+            buffers.slot_mapping,
+            buffers.seq_lens,
+            buffers.raw_seq_lens,
+            buffers.query_start_loc,
+            buffers.cum_query_lens,
+            buffers.start_pos,
+            buffers.pool_tail,
+            buffers.start_offsets,
+            buffers.pooled_slot_mapping,
+            n=n,
+            tokens=tokens,
+            source=source,
+            actual=common.num_actual_tokens,
+            pooled_rows=pooled,
+            logical=logical,
+            ratio=ratio,
+        )
+    ):
+        return (
+            buffers.positions[:tokens],
+            buffers.slot_mapping[:tokens],
+            buffers.seq_lens[:n],
+            buffers.raw_seq_lens[:n],
+            buffers.query_start_loc[: n + 1],
+            buffers.cum_query_lens[:n],
+            buffers.start_pos[:n],
+            buffers.pool_tail[:n],
+        )
     block = min(
         METADATA_BLOCK,
         max(METADATA_MIN_BLOCK, triton.next_power_of_2(triton.cdiv(max(tokens, n + 1), METADATA_PROGRAMS))),
@@ -369,6 +410,31 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
     writes = buffers["writes"].view(-1)[: n * width].view(n, width)
     state = buffers["state"].view(-1)[: n * width].view(n, width)
     retained = buffers["retained"].view(-1)[: n * width].view(n, width) if retained_width else None
+    if try_direct_keypool_tail(
+        common.query_start_loc,
+        common.seq_lens,
+        common.positions,
+        common.slot_mapping,
+        common.block_table_tensor,
+        history,
+        writes,
+        state,
+        retained,
+        n=n,
+        actual=common.num_actual_tokens,
+        pool=pool,
+        capacity=capacity,
+        page_rows=page_rows,
+        width=width,
+        speculative=retained_width > 0,
+    ):
+        return SimpleNamespace(
+            history_indices=history,
+            write_indices=writes,
+            state_indices=state,
+            retained_indices=retained,
+            page_rows=page_rows,
+        )
     _build_keypool_metadata_kernel[(triton.cdiv(n + 1, METADATA_MIN_BLOCK),)](
         common.query_start_loc,
         common.seq_lens,
@@ -423,85 +489,3 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
         retained_indices=retained,
         page_rows=page_rows,
     )
-
-
-@triton.jit(do_not_specialize=["num_reqs", "table_cols", "src_stride", "dst_stride"])
-def _build_safe_nonempty_metadata_kernel(
-    ends_ptr,
-    seq_ptr,
-    tails_ptr,
-    src_table_ptr,
-    safe_ends_ptr,
-    safe_seq_ptr,
-    safe_tails_ptr,
-    safe_table_ptr,
-    num_reqs,
-    table_cols,
-    src_stride,
-    dst_stride,
-    BLOCK: tl.constexpr,
-):
-    """Build in-place nonempty guard metadata once per step without appending a sentinel request.
-
-    Guarantees CANN pool_key_indexer always sees non-zero work (keeping batchSize == num_reqs,
-    avoiding the batchSize=8->9 core-split cliff) and valid physical block 0 on any empty or
-    idle-DP request even if block_table contains negative or out-of-bounds sentinel entries.
-    """
-    for req in range(tl.program_id(0), num_reqs, tl.num_programs(0)):
-        e = tl.load(ends_ptr + req).to(tl.int64)
-        s = tl.load(seq_ptr + req).to(tl.int64)
-        t = tl.load(tails_ptr + req).to(tl.int64)
-        is_last = req == (num_reqs - 1)
-        clamped_empty_last = is_last & (e <= 0)
-        se = tl.where(clamped_empty_last, 1, tl.maximum(e, 0))
-        ss = tl.where(clamped_empty_last, 1, tl.maximum(s, 1))
-        st = tl.where(clamped_empty_last, 0, tl.maximum(t, 0))
-        tl.store(safe_ends_ptr + req, se)
-        tl.store(safe_seq_ptr + req, ss)
-        tl.store(safe_tails_ptr + req, st)
-        sanitize_col0 = (s <= 0) | clamped_empty_last
-        for col_start in range(0, table_cols, BLOCK):
-            cols = col_start + tl.arange(0, BLOCK)
-            mask = cols < table_cols
-            val = tl.load(src_table_ptr + req * src_stride + cols, mask=mask, other=0)
-            val = tl.where((cols == 0) & (sanitize_col0 | (val < 0)), 0, val)
-            tl.store(safe_table_ptr + req * dst_stride + cols, val, mask=mask)
-
-
-def build_safe_nonempty_metadata(
-    ends,
-    seq,
-    tails,
-    block_table,
-    safe_ends_buf,
-    safe_seq_buf,
-    safe_tails_buf,
-    safe_table_buf,
-    copy_cols=None,
-):
-    """Populate per-step in-place nonempty guard buffers shared across all sparse attention layers."""
-    n = int(ends.numel())
-    table_cols = int(block_table.shape[1])
-    eff_cols = table_cols if copy_cols is None else max(1, min(int(copy_cols), table_cols))
-    src_table = block_table if block_table.stride(1) == 1 else block_table.contiguous()
-    safe_ends = safe_ends_buf[:n]
-    safe_seq = safe_seq_buf[:n]
-    safe_tails = safe_tails_buf[:n]
-    safe_table = safe_table_buf[:n, :table_cols]
-    grid = (min(n, 65535),)
-    _build_safe_nonempty_metadata_kernel[grid](
-        ends.contiguous(),
-        seq.contiguous(),
-        tails.contiguous(),
-        src_table,
-        safe_ends,
-        safe_seq,
-        safe_tails,
-        safe_table,
-        n,
-        eff_cols,
-        src_table.stride(0),
-        safe_table.stride(0),
-        BLOCK=1024,
-    )
-    return safe_ends, safe_seq, safe_tails, safe_table

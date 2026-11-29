@@ -105,15 +105,6 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_kpool_direct_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/kpool_direct_binding.cpp)
 
-  ascendc_library(glm5next_hc_fused_kernels SHARED
-    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/hc_fused_a3.cpp
-  )
-  ascendc_compile_definitions(glm5next_hc_fused_kernels PRIVATE ASCENDC_DUMP=0)
-  ascendc_compile_options(glm5next_hc_fused_kernels PRIVATE --cce-auto-sync=off)
-  target_link_options(glm5next_hc_fused_kernels PRIVATE "-Wl,-Bsymbolic")
-  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_hc_fused_kernels)
-  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/hc_fused_binding.cpp)
-
   ascendc_library(glm5next_direct_recurrent_kda_kernels SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_recurrent_kda_a3.cpp
   )
@@ -148,6 +139,15 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_sfa_nope512_main_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/sfa_nope512_binding.cpp)
 
+  ascendc_library(glm5next_hc_fused_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/hc_fused_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_hc_fused_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_hc_fused_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_hc_fused_kernels PRIVATE "-Wl,-Bsymbolic")
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_hc_fused_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/hc_fused_binding.cpp)
+
   ascendc_library(glm5next_direct_kda_3in1_kernels SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_a3.cpp
   )
@@ -163,6 +163,14 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_kda_3in1_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_binding.cpp)
 
+  ascendc_library(glm5next_direct_meta_aiv_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_meta_aiv_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_direct_meta_aiv_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_direct_meta_aiv_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_direct_meta_aiv_kernels PRIVATE "-Wl,-Bsymbolic")
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_meta_aiv_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_meta_aiv_binding.cpp)
 endif()
 
 include_directories(

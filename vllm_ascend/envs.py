@@ -128,6 +128,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     # recurrent state update, and gated RMSNorm into one Ascend 910C vector kernel.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_KDA_3IN1_AIV": lambda: _strict_binary_env("VLLM_ASCEND_KDA_3IN1_AIV", "0"),
+    # Opt-in: collapse decode metadata preparation kernels (keypool metadata,
+    # GDN speculative metadata, multi-group slot mapping, and input preparation)
+    # onto Ascend 910C vector cores.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_DIRECT_META_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_META_AIV", "0"),
 }
 
 # end-env-vars-definition

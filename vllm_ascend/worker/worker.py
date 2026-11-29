@@ -94,13 +94,14 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     plan_sparse_kv_offload_memory,
 )
-from vllm_ascend.attention.glm53_index_stream import model_uses_kpool_indexer, preload_index_stream
+from vllm_ascend.attention.glm53_index_stream import preload_index_stream
 from vllm_ascend.attention.sfa_nope512_a3 import preload_sfa_nope512_a3
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.models.glm5next.ops.direct_conv1d_a3 import preload_direct_conv1d_a3
 from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import preload_direct_kda_3in1_ext
 from vllm_ascend.models.glm5next.ops.direct_recurrent_kda_a3 import preload_direct_recurrent_kda_a3
 from vllm_ascend.models.glm5next.ops.hc_fused_a3 import preload_hc_fused_a3
+from vllm_ascend.ops.direct_meta_aiv import prepare_direct_meta_aiv_ready
 from vllm_ascend.ops.kpool_direct_a3 import prepare_kpool_direct_ready
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
@@ -108,6 +109,7 @@ from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
+    model_uses_kpool_indexer,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -512,6 +514,7 @@ class NPUWorker(WorkerBase):
         preload_direct_kda_3in1_ext(device)
         preload_direct_recurrent_kda_a3(device)
         preload_hc_fused_a3(device)
+        prepare_direct_meta_aiv_ready(device)
         prepare_kpool_direct_ready(device)
 
     def init_device(self):

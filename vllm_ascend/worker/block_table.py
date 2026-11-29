@@ -12,6 +12,7 @@ from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.utils import get_decode_context_model_parallel_world_size
+from vllm_ascend.ops.direct_meta_aiv import try_direct_slot_mapping_groups
 from vllm_ascend.ops.triton.compute_slot_mapping import (
     _compute_slot_mapping_kernel,
     _next_power_of_2,
@@ -418,6 +419,10 @@ class MultiGroupBlockTable:
         )
         if self._can_fuse_slot_mapping:
             self._fused_slot_mapping_group_count = len(active_block_tables)
+            self._fused_block_tables = tuple(table.block_table.gpu for table in active_block_tables)
+            self._fused_slot_mappings = tuple(table.slot_mapping.gpu for table in active_block_tables)
+            self._fused_block_sizes_host = tuple(table.block_size for table in active_block_tables)
+            self._fused_circular_host = tuple(int(table.is_circular) for table in active_block_tables)
             self._fused_max_num_batched_tokens = active_block_tables[0].max_num_batched_tokens
             self._fused_block_table_addrs = torch.tensor(
                 [block_table.block_table.gpu.data_ptr() for block_table in active_block_tables],
@@ -476,6 +481,19 @@ class MultiGroupBlockTable:
     ) -> None:
         num_tokens = positions.shape[0]
         if self._can_fuse_slot_mapping and not positions_compressed_list and not req_indices_compressed_list:
+            if try_direct_slot_mapping_groups(
+                num_reqs,
+                num_tokens,
+                self._fused_max_num_batched_tokens,
+                query_start_loc,
+                positions,
+                self._fused_block_tables,
+                self._fused_slot_mappings,
+                self._fused_block_sizes_host,
+                self._fused_circular_host,
+                pad_id=PAD_SLOT_ID,
+            ):
+                return
             compute_slot_mapping_fused_groups(
                 self._fused_slot_mapping_group_count,
                 num_reqs,
