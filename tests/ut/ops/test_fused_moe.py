@@ -3382,10 +3382,12 @@ def test_release_shared_schedule_submits_complete_shared_after_routed(monkeypatc
     runner.ascend_shared_experts.enqueue_gate_up_after_router.assert_not_called()
 
 
-def test_release_shared_schedule_uses_plain_add(monkeypatch):
+@pytest.mark.parametrize("release_shared_schedule", [True, False])
+def test_release_shared_schedule_uses_plain_add(monkeypatch, release_shared_schedule):
+    assert AscendMoERunner.forward is fused_moe_module.MoERunner.forward
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
-    runner._release_shared_schedule = True
+    runner._release_shared_schedule = release_shared_schedule
     shared = torch.randn(4, 7168, dtype=torch.bfloat16)
     routed = torch.randn_like(shared)
     runner._maybe_pad_hidden_states = lambda *args: (routed, None, None)
@@ -3395,7 +3397,6 @@ def test_release_shared_schedule_uses_plain_add(monkeypatch):
         AscendMoERunner, "_quant_method", property(lambda _: SimpleNamespace(has_unpadded_output=False))
     )
     monkeypatch.setattr(AscendMoERunner, "_fused_output_is_reduced", property(lambda _: True))
-    monkeypatch.setattr(fused_moe_module, "_unpack", lambda x: x)
     runner._maybe_reduce_routed_output_before_transform = lambda x, reduced: (x, reduced)
     runner._maybe_reduce_shared_expert_output = lambda x, reduced: x
     runner._maybe_apply_routed_scale_to_output = lambda a, b: (a, b)
