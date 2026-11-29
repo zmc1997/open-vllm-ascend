@@ -25,6 +25,8 @@ from vllm.v1.worker.utils import select_common_block_size
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.glm53_index_stream import index_stream
+from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolMetadata
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
@@ -73,6 +75,7 @@ from vllm_ascend.utils import (
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+    npu_stream_switch,
     oproj_tp_enable,
 )
 
@@ -2002,6 +2005,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             if gate_hidden_states is not None:
                 gate_hidden_states = hidden_states
 
+        early_indices = early_done = None
+        main_stream = indexer_stream = None
+        forked_indexer = False
         if fused_type != PreprocessType.NATIVE:
             # Keep the raw hidden states for the indexer's k path: the fused
             # preprocess below returns new tensors and does not modify this
@@ -2056,49 +2062,102 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # Wait before the first main or indexer cache access.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            kv_outputs = self.exec_kv(
-                kv_no_split,
-                cos,
-                sin,
-                kv_cache,
-                parallel_context.kv_slot_mapping,
-                attn_metadata,
-            )
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            # k_li no longer exists at this point: it is computed by
-            # indexer.forward_k below and gathered at cache-write time, so
-            # the fused gather below only carries the main KV.
-            fused_kv_no_split, kv_ag_handles = self._prepare_kv_for_parallel(
-                k_pe,
-                k_nope,
-                knope_scale,
-                parallel_context.gather_full_o_proj,
-            )
+            if (
+                type(self) is AscendSFAImpl
+                and self.qk_rope_head_dim == 0
+                and self.enable_sparse_sfa_c8
+                and self.runtime_has_indexer
+                and not self.skip_topk
+                and attn_metadata.attn_state
+                in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes > 0
+                and attn_metadata.num_actual_tokens > 0
+                and hidden_states.shape[0] > 0
+                and hidden_states.device.type == "npu"
+                and isinstance(q_c, torch.Tensor)
+                and isinstance(k_hidden_states, torch.Tensor)
+                and isinstance(indexer_attn_metadata, AscendIndexerKPoolMetadata)
+                and indexer_attn_metadata.query_metadata is None
+                and not parallel_context.gather_full_o_proj
+                and self._get_indexer_attn_q_gather_handle(attn_metadata) is None
+            ):
+                # Both connector waits precede the fork. With no context parallelism,
+                # prefill, or query gather, the key-pool indexer only accesses its own caches.
+                indexer_stream = index_stream(hidden_states.device)
+                if indexer_stream is not None:
+                    self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+                    main_stream = torch.npu.current_stream(hidden_states.device)
+                    inputs_ready = main_stream.record_event()
+                    hidden_states.record_stream(indexer_stream)
+                    q_c.record_stream(indexer_stream)
+                    k_hidden_states.record_stream(indexer_stream)
+                    forked_indexer = True
+                    try:
+                        with npu_stream_switch(indexer_stream):
+                            indexer_stream.wait_event(inputs_ready)
+                            early_indices = self.indexer(
+                                hidden_states,
+                                q_c,
+                                k_hidden_states,
+                                indexer_attn_metadata,
+                                compute_topk=True,
+                                attn_q_gather_handle=None,
+                            )
+                            early_done = indexer_stream.record_event()
+                        if early_indices is not None:
+                            early_indices.record_stream(main_stream)
+                    except Exception:
+                        main_stream.wait_stream(indexer_stream)
+                        raise
+            try:
+                kv_outputs = self.exec_kv(
+                    kv_no_split,
+                    cos,
+                    sin,
+                    kv_cache,
+                    parallel_context.kv_slot_mapping,
+                    attn_metadata,
+                )
+                k_pe, k_nope = kv_outputs[:2]
+                knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+                # k_li no longer exists at this point: it is computed by
+                # indexer.forward_k below and gathered at cache-write time, so
+                # the fused gather below only carries the main KV.
+                fused_kv_no_split, kv_ag_handles = self._prepare_kv_for_parallel(
+                    k_pe,
+                    k_nope,
+                    knope_scale,
+                    parallel_context.gather_full_o_proj,
+                )
 
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
-            if self.qk_rope_head_dim:
-                q_pe = self.rope_single(q_pe, cos, sin)
-            self._record_query_gather_context(
-                ql_nope,
-                q_pe,
-                attn_metadata,
-            )
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+                if self.qk_rope_head_dim:
+                    q_pe = self.rope_single(q_pe, cos, sin)
+                self._record_query_gather_context(
+                    ql_nope,
+                    q_pe,
+                    attn_metadata,
+                )
 
-            (
-                k_pe,
-                k_nope,
-            ) = self._store_parallel_kv(
-                k_pe,
-                k_nope,
-                knope_scale,
-                fused_kv_no_split,
-                kv_ag_handles,
-                kv_cache,
-                self._get_sfa_kv_slot_mapping(attn_metadata),
-                attn_metadata,
-                parallel_context.gather_full_o_proj,
-            )
+                (
+                    k_pe,
+                    k_nope,
+                ) = self._store_parallel_kv(
+                    k_pe,
+                    k_nope,
+                    knope_scale,
+                    fused_kv_no_split,
+                    kv_ag_handles,
+                    kv_cache,
+                    self._get_sfa_kv_slot_mapping(attn_metadata),
+                    attn_metadata,
+                    parallel_context.gather_full_o_proj,
+                )
+            except Exception:
+                if forked_indexer and main_stream is not None and indexer_stream is not None:
+                    main_stream.wait_stream(indexer_stream)
+                raise
 
         # A sharded-decode PCP rank can own no request but must still write
         # and gather KV with the other ranks.
@@ -2113,15 +2172,21 @@ class AscendSFAImpl(MLAAttentionImpl):
             # independently built metadata.
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
-            self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
-            topk_indices = self.indexer(
-                hidden_states,
-                q_c,
-                k_hidden_states,
-                indexer_attn_metadata,
-                compute_topk=not self.skip_topk and has_local_query,
-                attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
-            )
+            if early_done is not None:
+                assert main_stream is not None
+                main_stream.wait_event(early_done)
+                forked_indexer = False
+                topk_indices = early_indices
+            else:
+                self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=not self.skip_topk and has_local_query,
+                    attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
+                )
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
             elif self.use_index_cache and has_local_query:

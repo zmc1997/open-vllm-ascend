@@ -94,6 +94,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     plan_sparse_kv_offload_memory,
 )
+from vllm_ascend.attention.glm53_index_stream import model_uses_kpool_indexer, preload_index_stream
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.models.glm5next.ops.direct_conv1d_a3 import preload_direct_conv1d_a3
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -499,6 +500,8 @@ class NPUWorker(WorkerBase):
         return device
 
     def _preload_glm5next_a3_ops(self, device) -> None:
+        if model_uses_kpool_indexer(getattr(self, "model_config", None)):
+            preload_index_stream(device)
         preload_direct_conv1d_a3(device)
 
     def init_device(self):
