@@ -84,6 +84,13 @@ from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
+from .ops.hc_fused_a3 import (
+    is_hc_fused_enabled,
+    mark_layers_hc_param_dirty,
+    prepare_layer_hc_fused_cache,
+    try_fused_hc_post_pre_rmsnorm,
+    try_fused_hc_pre_rmsnorm,
+)
 from .ops.mhc_ops import hc_contract, hc_expand
 
 
@@ -487,6 +494,15 @@ class Glm5NextDecoderLayer(nn.Module):
 
         return x, residual, post, comb
 
+    def _hc_cache_attr(self, hc_fn: torch.Tensor) -> str | None:
+        if hc_fn is None:
+            return None
+        if hc_fn is getattr(self, "hc_attn_fn", None):
+            return "_hc_attn_fn_reord"
+        if hc_fn is getattr(self, "hc_ffn_fn", None):
+            return "_hc_ffn_fn_reord"
+        return None
+
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -496,6 +512,23 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        fused = try_fused_hc_pre_rmsnorm(
+            self,
+            self._hc_cache_attr(hc_fn),
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            hc_mult=self.n,
+            sinkhorn_iters=self.mhc_sinkhorn_iterations,
+            hc_norm_eps=self.rms_norm_eps,
+            hc_eps=self.hc_eps,
+            rms_norm_eps=norm_eps,
+            post_mult=self.mhc_post_mult_value,
+        )
+        if fused is not None:
+            return fused
         layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
             x,
             hc_fn,
@@ -536,6 +569,33 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        if (
+            is_hc_fused_enabled()
+            and type(self).hc_post is Glm5NextDecoderLayer.hc_post
+            and type(self).hc_pre is Glm5NextDecoderLayer.hc_pre
+            and "hc_post" not in self.__dict__
+            and "hc_pre" not in self.__dict__
+        ):
+            fused = try_fused_hc_post_pre_rmsnorm(
+                self,
+                self._hc_cache_attr(hc_fn),
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                hc_mult=self.n,
+                sinkhorn_iters=self.mhc_sinkhorn_iterations,
+                hc_norm_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                rms_norm_eps=norm_eps,
+                post_mult=self.mhc_post_mult_value,
+            )
+            if fused is not None:
+                return fused
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,
@@ -742,97 +802,129 @@ class Glm5NextModel(nn.Module):
             expert_params_mapping = []
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        loaded_hc_param_ids: set[int] = set()
+        load_succeeded = False
 
         _pending_wk_fp8: dict = {}
 
-        for args in weights:
-            name, loaded_weight = args[:2]
-            kwargs: dict = args[2] if len(args) > 2 else {}
-            if "rotary_emb.inv_freq" in name:
-                continue
+        try:
+            for args in weights:
+                name, loaded_weight = args[:2]
+                kwargs: dict = args[2] if len(args) > 2 else {}
+                if "rotary_emb.inv_freq" in name:
+                    continue
 
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-            if spec_layer is not None:
-                continue  # skip spec decode layers for main model
-            if "rotary_emb.cos_cached" in name or "rotary_emb.sin_cached" in name:
-                # Models trained using ColossalAI may include these tensors in
-                # the checkpoint. Skip them.
-                continue
+                spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+                if spec_layer is not None:
+                    continue  # skip spec decode layers for main model
+                if "rotary_emb.cos_cached" in name or "rotary_emb.sin_cached" in name:
+                    # Models trained using ColossalAI may include these tensors in
+                    # the checkpoint. Skip them.
+                    continue
 
-            # Handle FP8 indexer WK: dequantize to BF16 for fusion with
-            # weights_proj into wk_weights_proj.
-            if _try_load_fp8_indexer_wk(
-                name,
-                loaded_weight,
-                _pending_wk_fp8,
-                params_dict,
-                loaded_params,
-            ):
-                continue
+                # Handle FP8 indexer WK: dequantize to BF16 for fusion with
+                # weights_proj into wk_weights_proj.
+                if _try_load_fp8_indexer_wk(
+                    name,
+                    loaded_weight,
+                    _pending_wk_fp8,
+                    params_dict,
+                    loaded_params,
+                ):
+                    continue
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                # We have mlp.experts[0].gate_proj in the checkpoint.
-                # Since we handle the experts below in expert_params_mapping,
-                # we need to skip here BEFORE we update the name, otherwise
-                # name will be updated to mlp.experts[0].gate_up_proj, which
-                # will then be updated below in expert_params_mapping
-                # for mlp.experts[0].gate_gate_up_proj, which breaks load.
-                if ("mlp.experts." in name) and name not in params_dict:
-                    continue
-                name_mapped = name.replace(weight_name, param_name)
-                # QKV fusion: skip if fused module doesn't exist in model
-                if param_name == ".fused_qkv_a_proj" and name_mapped not in params_dict:
-                    continue
-                name = name_mapped
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-                if is_pp_missing_parameter(name, self):
-                    continue
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                break
-            else:
-                for idx, (
-                    param_name,
-                    weight_name,
-                    expert_id,
-                    expert_shard_id,
-                ) in enumerate(expert_params_mapping):
+                for param_name, weight_name, shard_id in stacked_params_mapping:
                     if weight_name not in name:
                         continue
-                    name = name.replace(weight_name, param_name)
+                    # We have mlp.experts[0].gate_proj in the checkpoint.
+                    # Since we handle the experts below in expert_params_mapping,
+                    # we need to skip here BEFORE we update the name, otherwise
+                    # name will be updated to mlp.experts[0].gate_up_proj, which
+                    # will then be updated below in expert_params_mapping
+                    # for mlp.experts[0].gate_gate_up_proj, which breaks load.
+                    if ("mlp.experts." in name) and name not in params_dict:
+                        continue
+                    name_mapped = name.replace(weight_name, param_name)
+                    # QKV fusion: skip if fused module doesn't exist in model
+                    if param_name == ".fused_qkv_a_proj" and name_mapped not in params_dict:
+                        continue
+                    name = name_mapped
+                    # Skip loading extra bias for GPTQ models.
+                    if name.endswith(".bias") and name not in params_dict:
+                        continue
                     if is_pp_missing_parameter(name, self):
                         continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
-                    weight_loader(
-                        param,
-                        loaded_weight,
-                        name,
-                        expert_id=expert_id,
-                        shard_id=expert_shard_id,
-                    )
+                    weight_loader(param, loaded_weight, shard_id)
                     break
                 else:
-                    # Skip loading extra bias for GPTQ models.
-                    if name.endswith(".bias") and name not in params_dict and not self.config.is_linear_attn:  # noqa: E501
-                        continue
-                    # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
-                    if remapped_name is None:
-                        continue
-                    name = remapped_name
-                    if is_pp_missing_parameter(name, self):
-                        continue
+                    for idx, (
+                        param_name,
+                        weight_name,
+                        expert_id,
+                        expert_shard_id,
+                    ) in enumerate(expert_params_mapping):
+                        if weight_name not in name:
+                            continue
+                        name = name.replace(weight_name, param_name)
+                        if is_pp_missing_parameter(name, self):
+                            continue
+                        param = params_dict[name]
+                        weight_loader = param.weight_loader
+                        weight_loader(
+                            param,
+                            loaded_weight,
+                            name,
+                            expert_id=expert_id,
+                            shard_id=expert_shard_id,
+                        )
+                        break
+                    else:
+                        # Skip loading extra bias for GPTQ models.
+                        if name.endswith(".bias") and name not in params_dict and not self.config.is_linear_attn:  # noqa: E501
+                            continue
+                        # Remapping the name of FP8 kv-scale.
+                        remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                        if remapped_name is None:
+                            continue
+                        name = remapped_name
+                        if is_pp_missing_parameter(name, self):
+                            continue
 
-                    param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    weight_loader(param, loaded_weight, **kwargs)
-            loaded_params.add(name)
+                        param = params_dict[name]
+                        if (
+                            name.endswith(".hc_attn_fn")
+                            or name.endswith(".hc_ffn_fn")
+                            or name in ("hc_attn_fn", "hc_ffn_fn")
+                        ):
+                            pid = id(param)
+                            loaded_hc_param_ids.add(pid)
+                            mark_layers_hc_param_dirty(self._active_layers, pid)
+                        weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                        weight_loader(param, loaded_weight, **kwargs)
+                loaded_params.add(name)
+            load_succeeded = True
+        finally:
+            if load_succeeded:
+                for layer in self._active_layers:
+                    prepare_layer_hc_fused_cache(layer, loaded_param_ids=loaded_hc_param_ids)
+                    self_attn = getattr(layer, "self_attn", None)
+                    if isinstance(self_attn, Glm5NextLinearAttention):
+                        self_attn.prepare_kda_weight_caches()
+            elif loaded_hc_param_ids:
+                # Best-effort per-layer flush of HC params written in this batch before
+                # propagating the load exception; historical dirty slots wait for normal retry,
+                # and any failed refresh keeps dirty=True so the next load_weights still refreshes.
+                for layer in self._active_layers:
+                    try:
+                        prepare_layer_hc_fused_cache(
+                            layer,
+                            loaded_param_ids=loaded_hc_param_ids,
+                            only_loaded=True,
+                        )
+                    except Exception:
+                        pass
         return loaded_params
 
 
