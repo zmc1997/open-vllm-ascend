@@ -6,6 +6,7 @@ import torch
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.models.glm5next.ops.direct_conv1d_a3 import try_direct_causal_conv1d_update
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 
 
@@ -21,6 +22,20 @@ def causal_conv1d(
     num_accepted_tokens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Consume GDN metadata and update the caller's [cache, state_len, dim] state."""
+    if cache_indices.dim() == 2 and cache_indices.shape[0] > 0 and cache_indices.shape[1] < 1:
+        raise ValueError("cache_indices with shape [B, 0] and B > 0 has no slot column")
+    if cache_indices.shape[0] > 0:
+        fused = try_direct_causal_conv1d_update(
+            x,
+            weight,
+            conv_state,
+            query_start_loc,
+            cache_indices,
+            run_mode=run_mode,
+            num_accepted_tokens=num_accepted_tokens,
+        )
+        if fused is not None:
+            return fused
     # Padded requests can be skipped by the kernel; their output must stay zero.
     output = torch.zeros_like(x)
     if cache_indices.shape[0] == 0:

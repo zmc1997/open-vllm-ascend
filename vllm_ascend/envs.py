@@ -87,6 +87,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: enable the fused Ascend 910C vector-core causal 1D convolution
+    # update kernel for GLM-5.3-Flash linear attention speculative decoding.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_DIRECT_CONV1D_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_CONV1D_AIV", "0"),
 }
 
 # end-env-vars-definition

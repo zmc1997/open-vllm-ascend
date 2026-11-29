@@ -95,6 +95,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.models.glm5next.ops.direct_conv1d_a3 import preload_direct_conv1d_a3
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
@@ -296,6 +297,7 @@ class NPUWorker(WorkerBase):
                     buffer.data.copy_(self._sleep_saved_buffers[name].data)
             self._sleep_saved_buffers = {}
 
+        self._preload_glm5next_a3_ops(getattr(self, "device", None))
         rl_config = get_ascend_config().rl_config
         cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
         if cleanup_enabled:
@@ -492,8 +494,12 @@ class NPUWorker(WorkerBase):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        self._preload_glm5next_a3_ops(device)
 
         return device
+
+    def _preload_glm5next_a3_ops(self, device) -> None:
+        preload_direct_conv1d_a3(device)
 
     def init_device(self):
         # NOTE: KEEP device the member of `NPUWorker`, as it will be checked
@@ -906,6 +912,7 @@ class NPUWorker(WorkerBase):
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            self._preload_glm5next_a3_ops(getattr(self, "device", None))
             npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.

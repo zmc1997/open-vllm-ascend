@@ -35,7 +35,7 @@ class TestEnvVariables(TestBase):
                     self.assertEqual(getattr(envs_ascend, var_name), var_handler())
 
                     handler_source = inspect.getsource(var_handler)
-                    if var_name == "VLLM_ASCEND_KVPOOL_RANGE_DEBUG":
+                    if "_strict_binary_env(" in handler_source:
                         test_vals = ["0", "1"]
                     elif "int(" in handler_source:
                         test_vals = ["123", "456"]
@@ -61,7 +61,11 @@ class TestEnvVariables(TestBase):
                 getattr(envs_ascend, var_name)
 
     def test_debug_env_vars_are_strict_and_disabled_by_default(self):
-        for name in ("VLLM_ASCEND_KVPOOL_RANGE_DEBUG",):
+        strict_binary_vars = (
+            "VLLM_ASCEND_KVPOOL_RANGE_DEBUG",
+            "VLLM_ASCEND_DIRECT_CONV1D_AIV",
+        )
+        for name in strict_binary_vars:
             original_val = os.environ.pop(name, None)
             try:
                 self.assertFalse(getattr(envs_ascend, name))
@@ -69,7 +73,7 @@ class TestEnvVariables(TestBase):
                     with self.subTest(name=name, value=value):
                         os.environ[name] = value
                         self.assertIs(getattr(envs_ascend, name), expected)
-                for value in ("", "2", "true", "-1"):
+                for value in ("", "2", "true", "false", "yes", "-1"):
                     with self.subTest(name=name, invalid=value):
                         os.environ[name] = value
                         with self.assertRaises(ValueError):
