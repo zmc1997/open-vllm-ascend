@@ -3666,6 +3666,7 @@ class TestNPUModelRunnerEncoderCacheReset(unittest.TestCase):
         runner.tmp_encoder_cache = {}
         runner.cpu_encoder_cache = {}
         runner.cached = {}
+        runner.mamba_state_idx = {}
         runner._offload_request_states = CopySfaRequestStates()
         runner._pending_encoder_cache_copies = deque()
         runner.late_interaction_runner = MagicMock()
@@ -3719,6 +3720,7 @@ class TestNPUModelRunnerScoreEncoderCache(unittest.TestCase):
         runner.cpu_encoder_cache = {}
         runner.tmp_encoder_cache = {}
         runner.cached = {}
+        runner.mamba_state_idx = {}
         runner._pending_encoder_cache_copies = deque()
         runner.use_score_encoder_cache = use_score_encoder_cache
         runner._offload_request_states = None
@@ -4073,6 +4075,7 @@ class TestNPUModelRunnerDebugger(unittest.TestCase):
         runner.model_config.is_encoder_decoder = False
         runner.synchronize_input_prep = nullcontext
         runner._update_states = MagicMock(return_value=None)
+        runner.cache_config = SimpleNamespace(mamba_cache_mode=None)
         runner.parallel_config = SimpleNamespace(distributed_executor_backend="external_launcher", data_parallel_size=2)
         runner._dummy_run = MagicMock()
         runner._start_dump_data = MagicMock()
@@ -4115,7 +4118,7 @@ class TestNPUModelRunnerDebugger(unittest.TestCase):
         runner.parallel_config = SimpleNamespace(
             distributed_executor_backend="external_launcher", data_parallel_size=2, enable_dbo=False
         )
-        runner.cache_config = SimpleNamespace(kv_sharing_fast_prefill=False)
+        runner.cache_config = SimpleNamespace(kv_sharing_fast_prefill=False, mamba_cache_mode=None)
         runner.input_batch = SimpleNamespace(num_reqs=1, req_ids=["req0"], prev_req_id_to_index=None)
         runner.requests = {}
         runner._start_dump_data = MagicMock()

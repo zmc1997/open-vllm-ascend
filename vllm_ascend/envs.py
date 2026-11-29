@@ -92,6 +92,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # mutable graph parameters are registered for the replayed token bucket.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC": lambda: _strict_binary_env("VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC", "0"),
+    # Opt-in: defer asynchronous Mamba state alignment synchronization and
+    # postprocess staging until after model forward on steady-state decode steps.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_ASYNC_MAMBA_DEFER": lambda: _strict_binary_env("VLLM_ASCEND_ASYNC_MAMBA_DEFER", "0"),
     # Opt-in: merge GLM-5.3-Flash linear attention gate projections (f_b_proj and
     # g_b_proj) into a single batched matrix multiplication.
     # Default: 0 (disabled). Valid values: 0 or 1.
