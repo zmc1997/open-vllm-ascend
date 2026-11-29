@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
+import functools
+import weakref
+
 import torch
 import torch.distributed as dist
+import torch.nn.modules.module as _torch_nn_module
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
@@ -13,6 +17,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -24,6 +29,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
+import vllm_ascend.envs as ascend_envs
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -34,7 +40,13 @@ from vllm_ascend.models.glm5next.config import Glm5NextConfig
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBackend
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.utils import get_potential_max_tokens, oproj_tp_enable
+
+
+def _is_kda_fg_bmm_enabled() -> bool:
+    """Return whether merged linear attention f_b_proj/g_b_proj batched matmul is enabled."""
+    return bool(ascend_envs.VLLM_ASCEND_KDA_FG_BMM)
 
 
 class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
@@ -224,9 +236,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.q_conv1d.weight.data = self.q_conv1d.weight.data.unsqueeze(1)
         self.k_conv1d.weight.data = self.k_conv1d.weight.data.unsqueeze(1)
         self.v_conv1d.weight.data = self.v_conv1d.weight.data.unsqueeze(1)
-        # Lazily-built merged q|k|v conv weight (built on first forward, after
-        # weights are loaded). See _forward.
-        self._merged_conv_weight: torch.Tensor | None = None
+        # Registered non-persistent merged q|k|v convolution weight buffer so
+        # level-2 sleep restores it via named_buffers() and RL weight reloads
+        # refresh it in place without breaking captured static graphs.
+        self.register_buffer("_merged_conv_weight", None, persistent=False)
+        self._merged_conv_weight_key: tuple | None = None
+        self._merged_conv_param_refs: tuple[weakref.ref, weakref.ref, weakref.ref] | None = None
+        self._wrap_conv_weight_loaders()
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(2)})
@@ -238,6 +254,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.g_b_proj",
         )
+        # Registered non-persistent merged [2, head_dim, local_projection_size] weight
+        # buffer for f_b_proj + g_b_proj batched matrix multiplication.
+        self.register_buffer("_merged_fg_b_weight", None, persistent=False)
+        self._merged_fg_b_weights: dict[tuple[torch.dtype, torch.device], torch.Tensor] = {}
+        self._merged_fg_b_weight_keys: dict[tuple[torch.dtype, torch.device], tuple | None] = {}
+        self._merged_fg_b_param_refs: dict[tuple[torch.dtype, torch.device], tuple[weakref.ref, weakref.ref]] = {}
+        if _is_kda_fg_bmm_enabled():
+            self._wrap_fg_b_weight_loaders()
         # Resolve FLA only when building the model, after device initialization.
         from vllm_ascend.utils import register_ascend_fla_customop
 
@@ -273,6 +297,567 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # every _forward call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
 
+    @staticmethod
+    def _safe_tensor_version(tensor: torch.Tensor) -> int | None:
+        return None if tensor.is_inference() else tensor._version
+
+    @staticmethod
+    def _is_stream_capturing(device: torch.device) -> bool:
+        if device.type != "npu":
+            return False
+        try:
+            fwd_ctx = get_forward_context()
+            if getattr(fwd_ctx, "capturing", False):
+                return True
+        except (AssertionError, ImportError):
+            pass
+        except Exception:
+            return True
+        npu_mod = getattr(torch, "npu", None)
+        if npu_mod is None:
+            return False
+        is_init = getattr(npu_mod, "is_initialized", None)
+        if callable(is_init):
+            try:
+                if not is_init():
+                    return False
+            except Exception:
+                return True
+        cap_fn = getattr(npu_mod, "is_current_stream_capturing", None)
+        if not callable(cap_fn):
+            return False
+        dev_ctx = getattr(npu_mod, "device", None)
+        try:
+            if callable(dev_ctx):
+                with dev_ctx(device):
+                    return bool(cap_fn())
+            return bool(cap_fn())
+        except Exception:
+            return True
+
+    @staticmethod
+    def _get_existing_callable(obj: object, attr: str):
+        if attr in getattr(obj, "__dict__", {}) or hasattr(type(obj), attr):
+            fn = getattr(obj, attr, None)
+            if callable(fn):
+                return fn
+        return None
+
+    @staticmethod
+    def _is_loader_wrapped(fn: object, owner_id: int, attr_name: str) -> bool:
+        owners = getattr(fn, attr_name, None)
+        return isinstance(owners, frozenset) and owner_id in owners
+
+    @staticmethod
+    def _conv_weight_2d(module: nn.Module) -> torch.Tensor:
+        w = module.weight
+        return w.view(w.size(0), w.size(2))
+
+    @classmethod
+    def _make_conv_key(
+        cls,
+        q_w: torch.Tensor,
+        k_w: torch.Tensor,
+        v_w: torch.Tensor,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[tuple, bool]:
+        qv = cls._safe_tensor_version(q_w)
+        kv = cls._safe_tensor_version(k_w)
+        vv = cls._safe_tensor_version(v_w)
+        key = (
+            q_w.data_ptr(),
+            qv,
+            tuple(q_w.stride()),
+            int(q_w.storage_offset()),
+            k_w.data_ptr(),
+            kv,
+            tuple(k_w.stride()),
+            int(k_w.storage_offset()),
+            v_w.data_ptr(),
+            vv,
+            tuple(v_w.stride()),
+            int(v_w.storage_offset()),
+            dtype,
+            device,
+        )
+        return key, (qv is None or kv is None or vv is None)
+
+    def _build_merged_conv_weight(self, dtype: torch.dtype) -> torch.Tensor:
+        return (
+            torch.cat(
+                [
+                    self._conv_weight_2d(self.q_conv1d),
+                    self._conv_weight_2d(self.k_conv1d),
+                    self._conv_weight_2d(self.v_conv1d),
+                ],
+                dim=0,
+            )
+            .transpose(0, 1)
+            .to(dtype=dtype)
+            .contiguous()
+        )
+
+    def _wrap_conv_weight_loaders(self) -> None:
+        owner_id = id(self)
+        marker = "_kda_conv_owners"
+        for proj in (self.q_conv1d, self.k_conv1d, self.v_conv1d):
+            for target_obj in (getattr(proj, "weight", None), proj):
+                if target_obj is None:
+                    continue
+                for attr in ("weight_loader", "weight_loader_v2"):
+                    orig_loader = self._get_existing_callable(target_obj, attr)
+                    if orig_loader is None or self._is_loader_wrapped(orig_loader, owner_id, marker):
+                        continue
+                    prev_owners = getattr(orig_loader, marker, None)
+                    owners = frozenset((*(prev_owners if isinstance(prev_owners, frozenset) else ()), owner_id))
+
+                    @functools.wraps(orig_loader)
+                    def _wrapped_conv_loader(*args, _orig=orig_loader, **kwargs):
+                        res = _orig(*args, **kwargs)
+                        self._refresh_merged_conv_weight_inplace()
+                        return res
+
+                    setattr(_wrapped_conv_loader, marker, owners)
+                    try:
+                        setattr(target_obj, attr, _wrapped_conv_loader)
+                    except (AttributeError, TypeError):
+                        pass
+
+            qm = getattr(proj, "quant_method", None)
+            orig_pwal = self._get_existing_callable(qm, "process_weights_after_loading") if qm is not None else None
+            if orig_pwal is not None and not self._is_loader_wrapped(orig_pwal, owner_id, marker):
+                prev_owners = getattr(orig_pwal, marker, None)
+                owners = frozenset((*(prev_owners if isinstance(prev_owners, frozenset) else ()), owner_id))
+
+                @functools.wraps(orig_pwal)
+                def _wrapped_conv_pwal(layer, *args, _orig=orig_pwal, **kwargs):
+                    res = _orig(layer, *args, **kwargs)
+                    if layer is self.q_conv1d or layer is self.k_conv1d or layer is self.v_conv1d:
+                        self._refresh_merged_conv_weight_inplace()
+                    return res
+
+                setattr(_wrapped_conv_pwal, marker, owners)
+                try:
+                    setattr(qm, "process_weights_after_loading", _wrapped_conv_pwal)
+                except (AttributeError, TypeError):
+                    pass
+
+    def _ensure_conv_loaders_wrapped(self) -> None:
+        owner_id = id(self)
+        marker = "_kda_conv_owners"
+        for proj in (self.q_conv1d, self.k_conv1d, self.v_conv1d):
+            for target_obj in (getattr(proj, "weight", None), proj):
+                if target_obj is None:
+                    continue
+                for attr in ("weight_loader", "weight_loader_v2"):
+                    fn = self._get_existing_callable(target_obj, attr)
+                    if fn is not None and not self._is_loader_wrapped(fn, owner_id, marker):
+                        self._wrap_conv_weight_loaders()
+                        self._merged_conv_weight_key = None
+                        return
+            qm = getattr(proj, "quant_method", None)
+            pwal = self._get_existing_callable(qm, "process_weights_after_loading") if qm is not None else None
+            if pwal is not None and not self._is_loader_wrapped(pwal, owner_id, marker):
+                self._wrap_conv_weight_loaders()
+                self._merged_conv_weight_key = None
+                return
+
+    def _refresh_merged_conv_weight_inplace(self) -> None:
+        self._ensure_conv_loaders_wrapped()
+        buf = self._merged_conv_weight
+        if buf is None or buf.is_inference():
+            self._merged_conv_weight_key = None
+            return
+        q_w = getattr(self.q_conv1d, "weight", None)
+        k_w = getattr(self.k_conv1d, "weight", None)
+        v_w = getattr(self.v_conv1d, "weight", None)
+        if not (
+            isinstance(q_w, torch.Tensor)
+            and isinstance(k_w, torch.Tensor)
+            and isinstance(v_w, torch.Tensor)
+            and q_w.device == buf.device
+            and k_w.device == buf.device
+            and v_w.device == buf.device
+        ):
+            self._merged_conv_weight_key = None
+            return
+        if self._is_stream_capturing(buf.device):
+            self._merged_conv_weight_key = None
+            return
+        with torch.inference_mode(False), torch.no_grad():
+            merged_src = self._build_merged_conv_weight(buf.dtype)
+            if merged_src.shape != buf.shape or merged_src.device != buf.device:
+                self._merged_conv_weight_key = None
+                return
+            buf.copy_(merged_src)
+        full_key, _ = self._make_conv_key(q_w, k_w, v_w, buf.dtype, buf.device)
+        self._merged_conv_weight_key = full_key
+        self._merged_conv_param_refs = (weakref.ref(q_w), weakref.ref(k_w), weakref.ref(v_w))
+
+    def _get_merged_conv_weight(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        self._ensure_conv_loaders_wrapped()
+        q_w = self.q_conv1d.weight
+        k_w = self.k_conv1d.weight
+        v_w = self.v_conv1d.weight
+        full_key, _ = self._make_conv_key(q_w, k_w, v_w, dtype, device)
+        buf = self._merged_conv_weight
+        refs = self._merged_conv_param_refs
+        refs_match = refs is not None and refs[0]() is q_w and refs[1]() is k_w and refs[2]() is v_w
+        expected_shape = (q_w.size(2), q_w.size(0) + k_w.size(0) + v_w.size(0))
+        valid_buf = (
+            buf is not None
+            and not buf.is_inference()
+            and buf.shape == expected_shape
+            and buf.dtype == dtype
+            and buf.device == device
+        )
+        if valid_buf and self._merged_conv_weight_key == full_key and refs_match:
+            return buf
+        if self._is_stream_capturing(device):
+            return self._build_merged_conv_weight(dtype)
+        with torch.inference_mode(False), torch.no_grad():
+            merged_src = self._build_merged_conv_weight(dtype)
+            if valid_buf:
+                buf.copy_(merged_src)
+            else:
+                buf = merged_src.clone()
+                self.register_buffer("_merged_conv_weight", buf, persistent=False)
+        self._merged_conv_weight_key = full_key
+        self._merged_conv_param_refs = (weakref.ref(q_w), weakref.ref(k_w), weakref.ref(v_w))
+        return buf
+
+    @classmethod
+    def _make_fg_b_key(
+        cls, f_w: torch.Tensor, g_w: torch.Tensor
+    ) -> tuple[
+        tuple[
+            int,
+            int | None,
+            tuple[int, ...],
+            int,
+            int,
+            int | None,
+            tuple[int, ...],
+            int,
+            torch.dtype,
+            torch.device,
+        ],
+        bool,
+    ]:
+        f_ver = cls._safe_tensor_version(f_w)
+        g_ver = cls._safe_tensor_version(g_w)
+        key = (
+            f_w.data_ptr(),
+            f_ver,
+            tuple(f_w.stride()),
+            int(f_w.storage_offset()),
+            g_w.data_ptr(),
+            g_ver,
+            tuple(g_w.stride()),
+            int(g_w.storage_offset()),
+            f_w.dtype,
+            f_w.device,
+        )
+        return key, (f_ver is None or g_ver is None)
+
+    @staticmethod
+    def _copy_fg_weights_into(merged: torch.Tensor, f_w: torch.Tensor, g_w: torch.Tensor) -> None:
+        with torch.inference_mode(False), torch.no_grad():
+            merged[0].copy_(f_w.t())
+            merged[1].copy_(g_w.t())
+
+    def _invalidate_fg_b_keys(
+        self, keep_slot: tuple[torch.dtype, torch.device] | None = None
+    ) -> None:
+        keys = getattr(self, "_merged_fg_b_weight_keys", None)
+        if isinstance(keys, dict):
+            for slot in list(keys.keys()):
+                if slot != keep_slot:
+                    keys[slot] = None
+        refs = getattr(self, "_merged_fg_b_param_refs", None)
+        if isinstance(refs, dict):
+            for slot in list(refs.keys()):
+                if slot != keep_slot:
+                    refs.pop(slot, None)
+
+    def _params_match_slot(
+        self, slot: tuple[torch.dtype, torch.device], f_w: torch.Tensor, g_w: torch.Tensor
+    ) -> bool:
+        refs = getattr(self, "_merged_fg_b_param_refs", None)
+        if not isinstance(refs, dict):
+            return False
+        pair = refs.get(slot)
+        if pair is None:
+            return False
+        return pair[0]() is f_w and pair[1]() is g_w
+
+    def _record_slot_param_refs(
+        self, slot: tuple[torch.dtype, torch.device], f_w: torch.Tensor, g_w: torch.Tensor
+    ) -> None:
+        refs = getattr(self, "_merged_fg_b_param_refs", None)
+        if not isinstance(refs, dict):
+            refs = {}
+            self._merged_fg_b_param_refs = refs
+        refs[slot] = (weakref.ref(f_w), weakref.ref(g_w))
+
+    def _invalidate_if_weights_mismatched(self) -> None:
+        f_w = getattr(self.f_b_proj, "weight", None)
+        g_w = getattr(self.g_b_proj, "weight", None)
+        if not (isinstance(f_w, torch.Tensor) and isinstance(g_w, torch.Tensor)):
+            self._invalidate_fg_b_keys()
+            return
+        if f_w.dtype != g_w.dtype or f_w.device != g_w.device:
+            self._invalidate_fg_b_keys()
+            return
+        slot = (f_w.dtype, f_w.device)
+        keys = getattr(self, "_merged_fg_b_weight_keys", None)
+        cached_key = keys.get(slot) if isinstance(keys, dict) else None
+        full_key, has_inf = self._make_fg_b_key(f_w, g_w)
+        if has_inf or cached_key != full_key or not self._params_match_slot(slot, f_w, g_w):
+            self._invalidate_fg_b_keys()
+
+    def _ensure_fg_b_loaders_wrapped(self) -> bool:
+        owner_id = id(self)
+        marker = "_kda_fg_bmm_owners"
+        for proj in (self.f_b_proj, self.g_b_proj):
+            for target_obj in (getattr(proj, "weight", None), proj):
+                if target_obj is None:
+                    continue
+                for attr in ("weight_loader", "weight_loader_v2"):
+                    fn = self._get_existing_callable(target_obj, attr)
+                    if fn is not None and not self._is_loader_wrapped(fn, owner_id, marker):
+                        self._wrap_fg_b_weight_loaders()
+                        self._invalidate_fg_b_keys()
+                        return True
+            qm = getattr(proj, "quant_method", None)
+            pwal = self._get_existing_callable(qm, "process_weights_after_loading") if qm is not None else None
+            if pwal is not None and not self._is_loader_wrapped(pwal, owner_id, marker):
+                self._wrap_fg_b_weight_loaders()
+                self._invalidate_fg_b_keys()
+                return True
+        return False
+
+    def _wrap_fg_b_weight_loaders(self) -> None:
+        owner_id = id(self)
+        marker = "_kda_fg_bmm_owners"
+        for proj in (self.f_b_proj, self.g_b_proj):
+            for target_obj in (getattr(proj, "weight", None), proj):
+                if target_obj is None:
+                    continue
+                for attr in ("weight_loader", "weight_loader_v2"):
+                    orig_loader = self._get_existing_callable(target_obj, attr)
+                    if orig_loader is None or self._is_loader_wrapped(orig_loader, owner_id, marker):
+                        continue
+                    prev_owners = getattr(orig_loader, marker, None)
+                    owners = frozenset((*(prev_owners if isinstance(prev_owners, frozenset) else ()), owner_id))
+
+                    @functools.wraps(orig_loader)
+                    def _wrapped_loader(*args, _orig=orig_loader, **kwargs):
+                        res = _orig(*args, **kwargs)
+                        self._refresh_merged_fg_b_weight_inplace()
+                        return res
+
+                    setattr(_wrapped_loader, marker, owners)
+                    try:
+                        setattr(target_obj, attr, _wrapped_loader)
+                    except (AttributeError, TypeError):
+                        pass
+
+            qm = getattr(proj, "quant_method", None)
+            orig_pwal = self._get_existing_callable(qm, "process_weights_after_loading") if qm is not None else None
+            if orig_pwal is not None and not self._is_loader_wrapped(orig_pwal, owner_id, marker):
+                prev_owners = getattr(orig_pwal, marker, None)
+                owners = frozenset((*(prev_owners if isinstance(prev_owners, frozenset) else ()), owner_id))
+
+                @functools.wraps(orig_pwal)
+                def _wrapped_pwal(layer, *args, _orig=orig_pwal, **kwargs):
+                    res = _orig(layer, *args, **kwargs)
+                    if layer is self.f_b_proj or layer is self.g_b_proj:
+                        self._refresh_merged_fg_b_weight_inplace()
+                    return res
+
+                setattr(_wrapped_pwal, marker, owners)
+                try:
+                    setattr(qm, "process_weights_after_loading", _wrapped_pwal)
+                except (AttributeError, TypeError):
+                    pass
+
+    def _refresh_merged_fg_b_weight_inplace(self) -> None:
+        buffers = getattr(self, "_merged_fg_b_weights", None)
+        has_buffers = isinstance(buffers, dict) and bool(buffers)
+        enabled = _is_kda_fg_bmm_enabled()
+        if not enabled and not has_buffers:
+            # Cold-start disabled: never wrap loaders or submit device copies.
+            self._invalidate_fg_b_keys()
+            return
+        if enabled:
+            self._ensure_fg_b_loaders_wrapped()
+        if not has_buffers:
+            self._invalidate_fg_b_keys()
+            return
+        keys = getattr(self, "_merged_fg_b_weight_keys", None)
+        if not isinstance(keys, dict):
+            keys = {}
+            self._merged_fg_b_weight_keys = keys
+        f_w = getattr(self.f_b_proj, "weight", None)
+        g_w = getattr(self.g_b_proj, "weight", None)
+        expected_shape = (self.local_projection_size, self.head_dim)
+        target_shape = (2, self.head_dim, self.local_projection_size)
+        if (
+            isinstance(f_w, torch.Tensor)
+            and isinstance(g_w, torch.Tensor)
+            and f_w.shape == expected_shape
+            and g_w.shape == expected_shape
+            and f_w.dtype == g_w.dtype
+            and f_w.device == g_w.device
+        ):
+            # Never record a buffer copy_ into an active static graph stream capture.
+            if self._is_stream_capturing(f_w.device):
+                self._invalidate_fg_b_keys()
+                return
+            slot = (f_w.dtype, f_w.device)
+            self._invalidate_fg_b_keys(keep_slot=slot)
+            merged = buffers.get(slot)
+            if (
+                merged is not None
+                and not merged.is_inference()
+                and merged.shape == target_shape
+                and merged.dtype == f_w.dtype
+                and merged.device == f_w.device
+            ):
+                # Refresh existing buffers in place even when toggled off so
+                # previously captured static graphs never read stale weights.
+                self._copy_fg_weights_into(merged, f_w, g_w)
+                full_key, has_inf = self._make_fg_b_key(f_w, g_w)
+                keys[slot] = None if has_inf else full_key
+                self._record_slot_param_refs(slot, f_w, g_w)
+                self.register_buffer("_merged_fg_b_weight", merged, persistent=False)
+            else:
+                keys[slot] = None
+        else:
+            self._invalidate_fg_b_keys()
+
+    def refresh_merged_fg_b_weight(self) -> None:
+        self._refresh_merged_fg_b_weight_inplace()
+
+    @staticmethod
+    def _is_standard_unquant_col_linear(proj: object) -> bool:
+        p_cls = type(proj)
+        if (
+            (p_cls is not ColumnParallelLinear and p_cls is not AscendColumnParallelLinear)
+            or "forward" in getattr(proj, "__dict__", {})
+            or bool(getattr(proj, "_forward_hooks", None))
+            or bool(getattr(proj, "_forward_pre_hooks", None))
+            or bool(_torch_nn_module._global_forward_hooks)
+            or bool(_torch_nn_module._global_forward_pre_hooks)
+            or getattr(proj, "base_layer", None) is not None
+            or hasattr(proj, "punica_wrapper")
+            or getattr(proj, "bias", None) is not None
+            or getattr(proj, "gather_output", False)
+            or getattr(proj, "precast_fp32_weight", False)
+            or getattr(proj, "custom_op", None) is not None
+        ):
+            return False
+        qm = getattr(proj, "quant_method", None)
+        if qm is None:
+            return False
+        q_cls = type(qm)
+        if (
+            (q_cls is not UnquantizedLinearMethod and q_cls is not AscendUnquantizedLinearMethod)
+            or "apply" in getattr(qm, "__dict__", {})
+        ):
+            return False
+        return True
+
+    def _get_merged_fg_b_weight(
+        self,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        enabled = _is_kda_fg_bmm_enabled()
+        buffers = getattr(self, "_merged_fg_b_weights", None)
+        if not enabled:
+            if isinstance(buffers, dict) and buffers:
+                self._invalidate_if_weights_mismatched()
+            return None
+
+        self._ensure_fg_b_loaders_wrapped()
+
+        if dtype != torch.bfloat16 or device.type != "npu":
+            self._invalidate_fg_b_keys()
+            return None
+
+        f_proj = self.f_b_proj
+        g_proj = self.g_b_proj
+        if not (
+            self._is_standard_unquant_col_linear(f_proj)
+            and self._is_standard_unquant_col_linear(g_proj)
+        ):
+            self._invalidate_fg_b_keys()
+            return None
+        f_w = getattr(f_proj, "weight", None)
+        g_w = getattr(g_proj, "weight", None)
+        expected_shape = (self.local_projection_size, self.head_dim)
+        if (
+            not isinstance(f_w, torch.Tensor)
+            or not isinstance(g_w, torch.Tensor)
+            or f_w.shape != expected_shape
+            or g_w.shape != expected_shape
+            or f_w.dtype != dtype
+            or g_w.dtype != dtype
+            or f_w.device != device
+            or g_w.device != device
+        ):
+            self._invalidate_fg_b_keys()
+            return None
+
+        slot = (dtype, device)
+        target_shape = (2, self.head_dim, self.local_projection_size)
+        merged = buffers.get(slot) if isinstance(buffers, dict) else None
+        keys = getattr(self, "_merged_fg_b_weight_keys", None)
+        cached_key = keys.get(slot) if isinstance(keys, dict) else None
+        full_key, has_inf = self._make_fg_b_key(f_w, g_w)
+        if has_inf:
+            # Unversioned inference tensors cannot prove weight freshness without
+            # recopying on every forward; fall back directly to the two stock projections.
+            self._invalidate_fg_b_keys()
+            return None
+        key_matches = (cached_key == full_key) and self._params_match_slot(slot, f_w, g_w)
+        valid_buf = (
+            merged is not None
+            and not merged.is_inference()
+            and merged.shape == target_shape
+            and merged.dtype == dtype
+            and merged.device == device
+        )
+        if self._is_stream_capturing(device):
+            if (not valid_buf) or (not key_matches):
+                self._invalidate_fg_b_keys()
+                return None
+            return merged
+
+        if (not valid_buf) or (not key_matches):
+            if not isinstance(buffers, dict):
+                buffers = {}
+                self._merged_fg_b_weights = buffers
+            if not isinstance(keys, dict):
+                keys = {}
+                self._merged_fg_b_weight_keys = keys
+            if valid_buf:
+                self._copy_fg_weights_into(merged, f_w, g_w)
+            else:
+                with torch.inference_mode(False), torch.no_grad():
+                    merged = torch.empty(target_shape, dtype=dtype, device=device)
+                    merged[0].copy_(f_w.t())
+                    merged[1].copy_(g_w.t())
+                buffers[slot] = merged
+            self._invalidate_fg_b_keys(keep_slot=slot)
+            keys[slot] = full_key
+            self._record_slot_param_refs(slot, f_w, g_w)
+            self.register_buffer("_merged_fg_b_weight", merged, persistent=False)
+        return merged
+
     def get_attn_backend(self):
         return AscendGDNHostMetadataBackend
 
@@ -284,28 +869,54 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
-        qkv, beta_raw, f_a, g_a = projected.split(
-            [
-                3 * self.local_projection_size,
-                self.local_num_heads,
-                self.head_dim,
-                self.head_dim,
-            ],
-            dim=-1,
-        )
+        qkv_end = 3 * self.local_projection_size
+        beta_end = qkv_end + self.local_num_heads
+        expected_proj_dim = beta_end + 2 * self.head_dim
+        if (
+            num_tokens > 0
+            and projected.ndim == 2
+            and projected.shape[0] == num_tokens
+            and projected.shape[1] == expected_proj_dim
+        ):
+            merged_fg_w = self._get_merged_fg_b_weight(projected.dtype, projected.device)
+        else:
+            merged_fg_w = None
+            if getattr(self, "_merged_fg_b_weights", None):
+                self._invalidate_if_weights_mismatched()
+        if merged_fg_w is not None:
+            qkv = projected[:, :qkv_end]
+            beta_raw = projected[:, qkv_end:beta_end]
+            beta = beta_raw.unsqueeze(0)
+            # Zero-copy [2, num_tokens, head_dim] view consumed directly by batched
+            # matrix multiplication without intermediate concatenation copies.
+            fg_a = projected[:, beta_end:].reshape(num_tokens, 2, self.head_dim).transpose(0, 1)
+            fg_out = torch.bmm(fg_a, merged_fg_w)
+            g1 = fg_out[0].reshape(1, num_tokens, self.local_num_heads, self.head_dim)
+            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+            g2 = fg_out[1].reshape(num_tokens, self.local_num_heads, self.head_dim)
+        else:
+            qkv, beta_raw, f_a, g_a = projected.split(
+                [
+                    qkv_end,
+                    self.local_num_heads,
+                    self.head_dim,
+                    self.head_dim,
+                ],
+                dim=-1,
+            )
 
-        # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
-        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
-        # pre-computed fp32 sigmoid — computed lazily in _forward. Pure decode
-        # / spec-verify steps then skip the separate sigmoid and its fp32
-        # intermediate entirely.
-        beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
-        g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+            # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
+            # at load (SIGMOID_BETA), and only the chunked prefill path needs the
+            # pre-computed fp32 sigmoid — computed lazily in _forward. Pure decode
+            # / spec-verify steps then skip the separate sigmoid and its fp32
+            # intermediate entirely.
+            beta = beta_raw.unsqueeze(0)
+            g1 = self.f_b_proj(f_a)[0]
+            g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
 
-        g_proj_states = self.g_b_proj(g_a)[0]
-        # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
-        g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+            g_proj_states = self.g_b_proj(g_a)[0]
+            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+            g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
@@ -413,24 +1024,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # One merged short-conv over q|k|v instead of three separate calls. The
         # 1D conv is independent per channel, so concatenating q/k/v along the
         # channel dim preserves the independent q/k/v convolutions.
-        # The merged weight is q|k|v conv weights concatenated;
-        # built once and cached (params are fixed after load). conv_state is
-        # already stored as the merged q|k|v state, so it is used directly.
-        if self._merged_conv_weight is None:
-
-            def _w(m):
-                return m.weight.view(m.weight.size(0), m.weight.size(2))
-
-            self._merged_conv_weight = (
-                torch.cat(
-                    [_w(self.q_conv1d), _w(self.k_conv1d), _w(self.v_conv1d)],
-                    dim=0,
-                )
-                .transpose(0, 1)
-                .to(dtype=qkv_proj_states.dtype)
-                .contiguous()
-            )
-        conv_weights = self._merged_conv_weight
+        conv_weights = self._get_merged_conv_weight(qkv_proj_states.dtype, qkv_proj_states.device)
 
         # Split projections / gating into spec (draft-verify) and non-spec token
         # groups when speculative decoding is active. Spec tokens carry

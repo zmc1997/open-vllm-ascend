@@ -87,6 +87,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: merge GLM-5.3-Flash linear attention gate projections (f_b_proj and
+    # g_b_proj) into a single batched matrix multiplication.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_KDA_FG_BMM": lambda: _strict_binary_env("VLLM_ASCEND_KDA_FG_BMM", "0"),
     # Opt-in: enable the fused Ascend 910C vector-core causal 1D convolution
     # update kernel for GLM-5.3-Flash linear attention speculative decoding.
     # Default: 0 (disabled). Valid values: 0 or 1.
