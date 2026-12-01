@@ -19,14 +19,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from vllm.forward_context import get_forward_context, is_forward_context_available
 
 import vllm_ascend.envs as ascend_envs
 from vllm_ascend.device.hardware import AscendDeviceType, device_type_from_runtime_soc
+from vllm_ascend.device.stream_capture import probe_stream_capture
 from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import _get_vector_core_count
 from vllm_ascend.utils import enable_custom_op
-
-_DEFAULT_GET_FORWARD_CONTEXT = get_forward_context
 
 try:
     import torch_npu
@@ -59,43 +57,7 @@ def _stream_key(device: torch.device, dev_idx: int) -> tuple[int, int]:
 
 
 def _is_capturing(device: torch.device | None = None) -> bool:
-    if device is not None and device.type != "npu":
-        return False
-    try:
-        if get_forward_context is not _DEFAULT_GET_FORWARD_CONTEXT or is_forward_context_available():
-            fwd_ctx = get_forward_context()
-            if getattr(fwd_ctx, "capturing", False):
-                return True
-    except (AssertionError, ImportError):
-        pass
-    except Exception:
-        return True
-    npu_mod = getattr(torch, "npu", None)
-    if npu_mod is None:
-        return False
-    dev_idx = device.index if (device is not None and device.type == "npu") else None
-    if dev_idx is None or dev_idx not in _READY_DEVICES:
-        is_init = getattr(npu_mod, "is_initialized", None)
-        if callable(is_init):
-            try:
-                if not is_init():
-                    return False
-            except Exception:
-                return True
-    cap_fn = getattr(npu_mod, "is_current_stream_capturing", None)
-    if not callable(cap_fn):
-        return False
-    try:
-        if device is not None and device.type == "npu":
-            cur_dev = int(npu_mod.current_device())
-            target_dev = int(dev_idx) if dev_idx is not None else cur_dev
-            if target_dev != cur_dev:
-                with npu_mod.device(target_dev):
-                    return bool(cap_fn())
-        return bool(cap_fn())
-    except Exception:
-        # Fail closed: if capture state cannot be queried safely, treat as capturing.
-        return True
+    return probe_stream_capture(device, _READY_DEVICES) is not False
 
 
 def _is_a3_device(dev_idx: int, *, capturing: bool) -> bool:

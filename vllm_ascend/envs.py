@@ -109,6 +109,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # cache writes into a pure vector-core AscendC kernel on Ascend 910C.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_INDEXER_KPOOL_DIRECT": lambda: _strict_binary_env("VLLM_ASCEND_INDEXER_KPOOL_DIRECT", "0"),
+    # Opt-in: fuse GLM-5.3-Flash hyper-connection residual mixing and RMSNorm
+    # on Ascend A3 vector cores for small token batches (S <= 8).
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_FUSED_HC_AIV": lambda: _strict_binary_env("VLLM_ASCEND_FUSED_HC_AIV", "0"),
     "VLLM_PATCH_TRACE": lambda: os.getenv("VLLM_PATCH_TRACE") == "1",
 }
 

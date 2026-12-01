@@ -367,6 +367,13 @@ class NPUWorker(WorkerBase):
         self.weight_transfer_engine.finish_weight_update()
         self.model_runner.reset_lora_state()
         self._weight_update_active = False
+        if envs_ascend.VLLM_ASCEND_FUSED_HC_AIV:
+            self._refresh_hc_caches_after_reload()
+
+    def _refresh_hc_caches_after_reload(self) -> None:
+        from vllm_ascend.models.glm5next.ops.hc_fused_a3 import refresh_hc_caches_after_reload
+
+        refresh_hc_caches_after_reload(self.model_runner.get_model())
 
     def shutdown(self) -> None:
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
@@ -503,6 +510,10 @@ class NPUWorker(WorkerBase):
             from vllm_ascend.ops.kpool_direct_a3 import prepare_kpool_direct_ready
 
             prepare_kpool_direct_ready(device)
+        if envs_ascend.VLLM_ASCEND_FUSED_HC_AIV:
+            from vllm_ascend.models.glm5next.ops.hc_fused_a3 import preload_hc_fused_a3
+
+            preload_hc_fused_a3(device)
 
         return device
 
@@ -1329,6 +1340,8 @@ class NPUWorker(WorkerBase):
 
     def reload_weights(self, *args, **kwargs) -> None:
         self.model_runner.reload_weights(*args, **kwargs)
+        if envs_ascend.VLLM_ASCEND_FUSED_HC_AIV:
+            self._refresh_hc_caches_after_reload()
 
     def check_health(self) -> None:
         import subprocess

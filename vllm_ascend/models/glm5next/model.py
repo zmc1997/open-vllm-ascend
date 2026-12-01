@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -75,6 +76,8 @@ from vllm.models.common.ops.sequence_parallel import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+
+import vllm_ascend.envs as envs_ascend
 
 from .attention import Glm5NextMLAAttention
 from .config import Glm5NextConfig
@@ -273,6 +276,8 @@ class Glm5NextDecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         is_mtp_layer: bool = False,
+        *,
+        hc_fused_enabled: bool = False,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -383,6 +388,23 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
             self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
+            if hc_fused_enabled:
+                from .ops.hc_fused_a3 import (
+                    try_fused_hc_post_pre_rmsnorm,
+                    try_fused_hc_pre_rmsnorm,
+                )
+
+                self._try_fused_hc_pre_rmsnorm = try_fused_hc_pre_rmsnorm
+                self._try_fused_hc_post_pre_rmsnorm = try_fused_hc_post_pre_rmsnorm
+                if type(self).hc_pre is Glm5NextDecoderLayer.hc_pre:
+                    self.hc_pre = self._hc_pre_fused  # type: ignore[method-assign]
+                if (
+                    type(self).hc_post_pre is Glm5NextDecoderLayer.hc_post_pre
+                    and type(self).hc_post is Glm5NextDecoderLayer.hc_post
+                    and type(self).hc_pre is Glm5NextDecoderLayer.hc_pre
+                ):
+                    self.hc_post_pre = self._hc_post_pre_fused  # type: ignore[method-assign]
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -486,6 +508,99 @@ class Glm5NextDecoderLayer(nn.Module):
             return x, None, None, None
 
         return x, residual, post, comb
+
+    def _hc_cache_attr(self, hc_fn: torch.Tensor) -> str | None:
+        if hc_fn is None:
+            return None
+        if hc_fn is getattr(self, "hc_attn_fn", None):
+            return "_hc_attn_fn_reord"
+        if hc_fn is getattr(self, "hc_ffn_fn", None):
+            return "_hc_ffn_fn_reord"
+        return None
+
+    def _hc_pre_fused(
+        self,
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
+    ):
+        fused = self._try_fused_hc_pre_rmsnorm(
+            self,
+            self._hc_cache_attr(hc_fn),
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            hc_mult=self.n,
+            sinkhorn_iters=self.mhc_sinkhorn_iterations,
+            hc_norm_eps=self.rms_norm_eps,
+            hc_eps=self.hc_eps,
+            rms_norm_eps=norm_eps,
+            post_mult=self.mhc_post_mult_value,
+            enabled=True,
+        )
+        if fused is not None:
+            return fused
+        return Glm5NextDecoderLayer.hc_pre(
+            self,
+            x,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+
+    def _hc_post_pre_fused(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_weight: torch.Tensor | None = None,
+        norm_eps: float = 0.0,
+    ):
+        if "hc_post" not in self.__dict__ and self.__dict__.get("hc_pre") in (None, self._hc_pre_fused):
+            fused = self._try_fused_hc_post_pre_rmsnorm(
+                self,
+                self._hc_cache_attr(hc_fn),
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                hc_mult=self.n,
+                sinkhorn_iters=self.mhc_sinkhorn_iterations,
+                hc_norm_eps=self.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                rms_norm_eps=norm_eps,
+                post_mult=self.mhc_post_mult_value,
+                enabled=True,
+            )
+            if fused is not None:
+                return fused
+        return Glm5NextDecoderLayer.hc_post_pre(
+            self,
+            x,
+            residual,
+            post,
+            comb,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
 
     def hc_pre(
         self,
@@ -603,6 +718,8 @@ class Glm5NextModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
+        self._hc_fused_enabled = bool(envs_ascend.VLLM_ASCEND_FUSED_HC_AIV)
+
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
             return Glm5NextDecoderLayer(
@@ -611,6 +728,7 @@ class Glm5NextModel(nn.Module):
                 layer_idx=layer_idx,
                 prefix=prefix,
                 topk_indices_buffer=topk_indices_buffer,
+                hc_fused_enabled=self._hc_fused_enabled,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -725,6 +843,53 @@ class Glm5NextModel(nn.Module):
     # Entries are (name, weight) or (name, weight, kwargs); the optional third
     # element carries per-weight loader arguments used by the fused FP8 paths.
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
+        if not self._hc_fused_enabled:
+            return self._load_weights(weights)
+
+        from .ops.hc_fused_a3 import (
+            mark_layers_hc_param_dirty,
+            prepare_layer_hc_fused_cache,
+        )
+
+        hc_param_ids = {
+            id(param)
+            for layer in self._active_layers
+            for attr in ("hc_attn_fn", "hc_ffn_fn")
+            if (param := getattr(layer, attr, None)) is not None
+        }
+        loaded_hc_param_ids: set[int] = set()
+
+        def get_weight_loader(param: nn.Parameter, attr: str, default: Callable) -> Callable:
+            pid = id(param)
+            if pid in hc_param_ids:
+                loaded_hc_param_ids.add(pid)
+                # Mark the cache before a layerwise loader can buffer the weight on meta.
+                mark_layers_hc_param_dirty(self._active_layers, pid)
+            return getattr(param, attr, default)
+
+        load_succeeded = False
+        try:
+            loaded_params = self._load_weights(weights, get_weight_loader)
+            load_succeeded = True
+        finally:
+            if load_succeeded:
+                for layer in self._active_layers:
+                    prepare_layer_hc_fused_cache(layer, loaded_param_ids=loaded_hc_param_ids)
+            elif loaded_hc_param_ids:
+                for layer in self._active_layers:
+                    with suppress(Exception):
+                        prepare_layer_hc_fused_cache(
+                            layer,
+                            loaded_param_ids=loaded_hc_param_ids,
+                            only_loaded=True,
+                        )
+        return loaded_params
+
+    def _load_weights(
+        self,
+        weights: Iterable[tuple[Any, ...]],
+        get_weight_loader: Callable[[nn.Parameter, str, Callable], Callable] = getattr,
+    ) -> set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             (".gate_up_proj", ".gate_proj", 0),
@@ -845,7 +1010,7 @@ class Glm5NextModel(nn.Module):
                         continue
 
                     param = params_dict[name]
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                    weight_loader = get_weight_loader(param, "weight_loader", default_weight_loader)
                     weight_loader(param, loaded_weight, **kwargs)
             loaded_params.add(name)
         return loaded_params

@@ -239,6 +239,9 @@ a3-560t:
       - name: kpool-direct-a3
         os: linux-aarch64-a3-800i-2
         tests: tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kpool_direct_a3.py
+      - name: hc-fused-a3
+        os: linux-aarch64-a3-800i-2
+        tests: tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hc_fused_a3.py
       # YAML-driven tests
       - name: Qwen3.5-27B-w8a8-A3
         os: linux-aarch64-a3-800i-2
