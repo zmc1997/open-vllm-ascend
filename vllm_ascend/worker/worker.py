@@ -514,6 +514,10 @@ class NPUWorker(WorkerBase):
             from vllm_ascend.models.glm5next.ops.hc_fused_a3 import preload_hc_fused_a3
 
             preload_hc_fused_a3(device)
+        if envs_ascend.VLLM_ASCEND_SFA_NOPE512:
+            from vllm_ascend.attention.sfa_nope512_a3 import preload_sfa_nope512_a3
+
+            preload_sfa_nope512_a3(device)
 
         return device
 

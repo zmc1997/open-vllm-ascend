@@ -124,6 +124,25 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   target_link_options(glm5next_hc_fused_kernels PRIVATE "-Wl,-Bsymbolic")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_hc_fused_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/hc_fused_binding.cpp)
+
+  ascendc_library(glm5next_sfa_nope512_main_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/sfa_nope512_main_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_sfa_nope512_main_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_sfa_nope512_main_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_sfa_nope512_main_kernels PRIVATE "-Wl,-Bsymbolic")
+  add_custom_target(patch_glm5next_sfa_nope512_host_stub
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py
+      --schem-mode-1
+      "${CMAKE_CURRENT_BINARY_DIR}/auto_gen/glm5next_sfa_nope512_main_kernels/host_stub.cpp"
+    DEPENDS glm5next_sfa_nope512_main_kernels_merge_obj "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py"
+  )
+  add_dependencies(glm5next_sfa_nope512_main_kernels_host_stub_obj patch_glm5next_sfa_nope512_host_stub)
+  target_include_directories(glm5next_sfa_nope512_main_kernels_host_stub_obj PRIVATE
+    ${ASCEND_HOME_PATH}/include
+  )
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_sfa_nope512_main_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/sfa_nope512_binding.cpp)
 endif()
 
 include_directories(

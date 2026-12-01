@@ -102,7 +102,7 @@ inline bool is_ascend910_93_soc()
     return soc != nullptr && std::strncmp(soc, "Ascend910_93", 12) == 0;
 }
 
-inline bool ensure_acl_runtime_device_context(c10::DeviceIndex dev_idx)
+inline bool ensure_acl_runtime_device_context(c10::DeviceIndex dev_idx, bool require_a3 = true)
 {
     if (dev_idx < 0) {
         return false;
@@ -132,7 +132,7 @@ inline bool ensure_acl_runtime_device_context(c10::DeviceIndex dev_idx)
             }
         }
     }
-    return is_ascend910_93_soc();
+    return !require_a3 || is_ascend910_93_soc();
 }
 
 inline bool is_stream_capturing_or_unknown(c10::DeviceIndex dev_idx)

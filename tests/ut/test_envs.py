@@ -68,6 +68,7 @@ class TestEnvVariables(TestBase):
             "VLLM_ASCEND_DIRECT_META_AIV",
             "VLLM_ASCEND_KDA_3IN1_AIV",
             "VLLM_ASCEND_INDEXER_KPOOL_DIRECT",
+            "VLLM_ASCEND_SFA_NOPE512",
             "VLLM_ASCEND_FUSED_HC_AIV",
         )
         for name in strict_binary_vars:

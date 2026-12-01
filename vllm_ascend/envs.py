@@ -101,6 +101,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Ascend 910C vector cores.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_DIRECT_META_AIV": lambda: _strict_binary_env("VLLM_ASCEND_DIRECT_META_AIV", "0"),
+    # Opt-in: mixed-core sparse flash attention and packed C8 cache stores on A3.
+    # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_SFA_NOPE512": lambda: _strict_binary_env("VLLM_ASCEND_SFA_NOPE512", "0"),
     # Opt-in: fuse GLM-5.3-Flash linear attention causal 1D convolution,
     # recurrent state update, and gated RMSNorm into one Ascend 910C vector kernel.
     # Default: 0 (disabled). Valid values: 0 or 1.
