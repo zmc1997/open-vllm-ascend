@@ -499,6 +499,10 @@ class NPUWorker(WorkerBase):
             from vllm_ascend.models.glm5next.ops.direct_kda_3in1_a3 import preload_direct_kda_3in1_ext
 
             preload_direct_kda_3in1_ext(device)
+        if envs_ascend.VLLM_ASCEND_INDEXER_KPOOL_DIRECT:
+            from vllm_ascend.ops.kpool_direct_a3 import prepare_kpool_direct_ready
+
+            prepare_kpool_direct_ready(device)
 
         return device
 

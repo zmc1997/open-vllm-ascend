@@ -67,6 +67,7 @@ class TestEnvVariables(TestBase):
             "VLLM_ASCEND_ASYNC_MAMBA_DEFER",
             "VLLM_ASCEND_DIRECT_META_AIV",
             "VLLM_ASCEND_KDA_3IN1_AIV",
+            "VLLM_ASCEND_INDEXER_KPOOL_DIRECT",
         )
         for name in strict_binary_vars:
             original_val = os.environ.pop(name, None)

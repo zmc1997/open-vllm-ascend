@@ -107,6 +107,14 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   add_dependencies(glm5next_direct_kda_3in1_kernels_host_stub_obj patch_glm5next_direct_kda_3in1_host_stub)
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_kda_3in1_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_binding.cpp)
+
+  ascendc_library(glm5next_kpool_direct_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/kpool_direct_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_kpool_direct_kernels PRIVATE ASCENDC_DUMP=0)
+  target_link_options(glm5next_kpool_direct_kernels PRIVATE "-Wl,-Bsymbolic")
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_kpool_direct_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/kpool_direct_binding.cpp)
 endif()
 
 include_directories(

@@ -105,6 +105,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # recurrent state update, and gated RMSNorm into one Ascend 910C vector kernel.
     # Default: 0 (disabled). Valid values: 0 or 1.
     "VLLM_ASCEND_KDA_3IN1_AIV": lambda: _strict_binary_env("VLLM_ASCEND_KDA_3IN1_AIV", "0"),
+    # Opt-in: fuse GLM-5.3-Flash KPool key/gate normalization, pooling, and
+    # cache writes into a pure vector-core AscendC kernel on Ascend 910C.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_INDEXER_KPOOL_DIRECT": lambda: _strict_binary_env("VLLM_ASCEND_INDEXER_KPOOL_DIRECT", "0"),
     "VLLM_PATCH_TRACE": lambda: os.getenv("VLLM_PATCH_TRACE") == "1",
 }
 
