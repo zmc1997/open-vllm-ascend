@@ -78,9 +78,19 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 endif()
 
-# Sparse KV cache offloading is currently supported on Atlas A3 only.
+# Sparse KV cache offloading and GLM-5.3-Flash A3 vector kernels are supported on Atlas A3 only.
+set(VLLM_ASCEND_A3_KERNEL_LIBS "")
 if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
+
+  ascendc_library(glm5next_direct_meta_aiv_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_meta_aiv_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_direct_meta_aiv_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_direct_meta_aiv_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_direct_meta_aiv_kernels PRIVATE "-Wl,-Bsymbolic")
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_meta_aiv_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_meta_aiv_binding.cpp)
 endif()
 
 include_directories(
@@ -102,7 +112,10 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
-  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
+  target_compile_definitions(vllm_ascend_C PRIVATE
+    VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD
+    VLLM_ASCEND_A3_SOC_VERSION=${SOC_VERSION}
+  )
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
@@ -200,6 +213,7 @@ else()
     vllm_ascend_C
     PUBLIC
     vllm_ascend_kernels
+    ${VLLM_ASCEND_A3_KERNEL_LIBS}
     ${VLLM_ASCEND_C_COMMON_LIBS}
   )
 endif()
@@ -209,5 +223,5 @@ target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGI
 if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
-  install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+  install(TARGETS vllm_ascend_C vllm_ascend_kernels ${VLLM_ASCEND_A3_KERNEL_LIBS} DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 endif()
