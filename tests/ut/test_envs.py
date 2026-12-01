@@ -64,6 +64,7 @@ class TestEnvVariables(TestBase):
         strict_binary_vars = (
             "VLLM_ASCEND_KVPOOL_RANGE_DEBUG",
             "VLLM_ASCEND_SKIP_SFA_REPLAY_SYNC",
+            "VLLM_ASCEND_ASYNC_MAMBA_DEFER",
         )
         for name in strict_binary_vars:
             original_val = os.environ.pop(name, None)
