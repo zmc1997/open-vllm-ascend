@@ -12,8 +12,10 @@
 #include <torch_npu/csrc/core/npu/NPUFunctions.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <typeinfo>
 
 #ifndef VLLM_ASCEND_A3_SOC_VERSION
@@ -145,6 +147,81 @@ inline bool is_stream_capturing_or_unknown(c10::DeviceIndex dev_idx)
 inline void record_native_stream(const at::Tensor& t, c10_npu::NPUStream stream)
 {
     c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), stream);
+}
+
+// Compute the inclusive-start, exclusive-end device byte span [lo, hi) covered by a
+// strided tensor with non-negative strides. Returns false on negative strides or overflow.
+inline bool tensor_byte_span(const at::Tensor& t, std::uintptr_t& lo, std::uintptr_t& hi)
+{
+    if (t.numel() == 0) {
+        lo = 0;
+        hi = 0;
+        return true;
+    }
+    const auto* ptr = t.data_ptr();
+    if (ptr == nullptr) {
+        return false;
+    }
+    const uint64_t elem_size = static_cast<uint64_t>(t.element_size());
+    uint64_t max_elem_off = 0;
+    for (int64_t d = 0; d < t.dim(); ++d) {
+        const int64_t sz = t.size(d);
+        const int64_t st = t.stride(d);
+        if (st < 0 || sz < 0) {
+            return false;
+        }
+        if (sz > 1 && st > 0) {
+            const uint64_t span_d = static_cast<uint64_t>(sz - 1);
+            const uint64_t stride_u = static_cast<uint64_t>(st);
+            if (span_d > std::numeric_limits<uint64_t>::max() / stride_u) {
+                return false;
+            }
+            const uint64_t prod = span_d * stride_u;
+            if (max_elem_off > std::numeric_limits<uint64_t>::max() - prod) {
+                return false;
+            }
+            max_elem_off += prod;
+        }
+    }
+    if (max_elem_off == std::numeric_limits<uint64_t>::max()) {
+        return false;
+    }
+    const uint64_t total_elems = max_elem_off + 1;
+    if (total_elems > std::numeric_limits<uint64_t>::max() / elem_size) {
+        return false;
+    }
+    const uint64_t byte_len = total_elems * elem_size;
+    lo = reinterpret_cast<std::uintptr_t>(ptr);
+    if (lo > std::numeric_limits<std::uintptr_t>::max() - static_cast<std::uintptr_t>(byte_len)) {
+        return false;
+    }
+    hi = lo + static_cast<std::uintptr_t>(byte_len);
+    return true;
+}
+
+// Returns true if two tensors overlap in device memory (or if either span is invalid).
+// Disjoint views inside the same backing c10::Storage return false.
+inline bool tensors_overlap_bytes(const at::Tensor& a, const at::Tensor& b)
+{
+    if (a.numel() == 0 || b.numel() == 0) {
+        return false;
+    }
+    std::uintptr_t lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
+    if (!tensor_byte_span(a, lo_a, hi_a) || !tensor_byte_span(b, lo_b, hi_b)) {
+        return true;
+    }
+    return lo_a < hi_b && lo_b < hi_a;
+}
+
+inline bool is_valid_fp32_pos(double v)
+{
+    constexpr double kFltMin = static_cast<double>(std::numeric_limits<float>::min());
+    constexpr double kFltMax = static_cast<double>(std::numeric_limits<float>::max());
+    if (!std::isfinite(v) || v < kFltMin || v > kFltMax) {
+        return false;
+    }
+    const float vf = static_cast<float>(v);
+    return std::isfinite(vf) && vf >= std::numeric_limits<float>::min();
 }
 
 }  // namespace vllm_ascend::glm5next

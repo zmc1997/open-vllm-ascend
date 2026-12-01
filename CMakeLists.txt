@@ -91,6 +91,22 @@ if(SOC_VERSION MATCHES "ascend910_93.*")
   target_link_options(glm5next_direct_meta_aiv_kernels PRIVATE "-Wl,-Bsymbolic")
   list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_meta_aiv_kernels)
   list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_meta_aiv_binding.cpp)
+
+  ascendc_library(glm5next_direct_kda_3in1_kernels SHARED
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_a3.cpp
+  )
+  ascendc_compile_definitions(glm5next_direct_kda_3in1_kernels PRIVATE ASCENDC_DUMP=0)
+  ascendc_compile_options(glm5next_direct_kda_3in1_kernels PRIVATE --cce-auto-sync=off)
+  target_link_options(glm5next_direct_kda_3in1_kernels PRIVATE "-Wl,-Bsymbolic")
+  add_custom_target(patch_glm5next_direct_kda_3in1_host_stub
+    COMMAND ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py
+      "${CMAKE_CURRENT_BINARY_DIR}/auto_gen/glm5next_direct_kda_3in1_kernels/host_stub.cpp"
+    DEPENDS glm5next_direct_kda_3in1_kernels_merge_obj "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_ascendc_host_stub.py"
+    COMMENT "Patching generated host_stub.cpp for glm5next_direct_kda_3in1_kernels"
+  )
+  add_dependencies(glm5next_direct_kda_3in1_kernels_host_stub_obj patch_glm5next_direct_kda_3in1_host_stub)
+  list(APPEND VLLM_ASCEND_A3_KERNEL_LIBS glm5next_direct_kda_3in1_kernels)
+  list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/glm5next/direct_kda_3in1_binding.cpp)
 endif()
 
 include_directories(
