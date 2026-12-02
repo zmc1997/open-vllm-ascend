@@ -104,6 +104,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Opt-in: mixed-core sparse flash attention and packed C8 cache stores on A3.
     # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
     "VLLM_ASCEND_SFA_NOPE512": lambda: _strict_binary_env("VLLM_ASCEND_SFA_NOPE512", "0"),
+    # Overlap the NoPE C8 SFA decode KPool indexer with Q/KV preprocessing.
+    # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_SFA_KPOOL_INDEX_STREAM": lambda: _strict_binary_env("VLLM_ASCEND_SFA_KPOOL_INDEX_STREAM", "0"),
     # Opt-in: fuse GLM-5.3-Flash linear attention causal 1D convolution,
     # recurrent state update, and gated RMSNorm into one Ascend 910C vector kernel.
     # Default: 0 (disabled). Valid values: 0 or 1.

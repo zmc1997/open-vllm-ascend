@@ -930,6 +930,18 @@ class AscendSFAImpl(MLAAttentionImpl):
 
             bind_sfa_nope512_a3(self)
 
+        if (
+            ascend_envs.VLLM_ASCEND_SFA_KPOOL_INDEX_STREAM
+            and type(self) is AscendSFAImpl
+            and self.qk_rope_head_dim == 0
+            and self.enable_sparse_sfa_c8
+            and not self.enable_sparse_sfa_turboquant
+            and self.has_indexer
+        ):
+            from vllm_ascend.attention.glm53_index_stream import bind_kpool_index_stream
+
+            bind_kpool_index_stream(self)
+
     # Select a single callable so the stock path still performs one dispatch lookup.
     _call_sfa_kernel = staticmethod(DeviceOperator.execute_sparse_flash_attention_process)
 
