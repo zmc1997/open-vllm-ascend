@@ -87,6 +87,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: defer asynchronous Mamba state alignment synchronization and
+    # postprocess staging until after model forward on steady-state decode steps,
+    # and skip the redundant host stream synchronize before static FULL ACLGraph
+    # replay when no mutable graph parameters are registered for the bucket.
+    # Default: 0 (disabled). Valid values: 0 or 1.
+    "VLLM_ASCEND_ASYNC_MAMBA_DEFER": lambda: _strict_binary_env("VLLM_ASCEND_ASYNC_MAMBA_DEFER", "0"),
 }
 
 # end-env-vars-definition
